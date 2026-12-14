@@ -1,0 +1,23 @@
+{
+  "description": "升级（拖拉机）四人两副牌小程序",
+  "packOptions": {
+    "ignore": [
+      {
+        "type": "folder",
+        "value": ".workbuddy"
+      }
+    ],
+    "include": []
+  },
+  "setting": {
+    "bundle": false,
+    "es6": true,
+    "minified": true,
+    "postcss": true,
+    "urlCheck": true
+  },
+  "compileType": "miniprogram",
+  "appid": "wx69ed41f4d5f1e2bf",
+  "projectname": "shengji-tuolaji",
+  "miniprogramRoot": "./"
+}

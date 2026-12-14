@@ -1,0 +1,60 @@
+<view class="page">
+    <view class="hero">
+        <view class="suits">
+            <text class="suit black">♠</text>
+            <text class="suit red">♥</text>
+            <text class="suit red">♦</text>
+            <text class="suit black">♣</text>
+        </view>
+        <text class="hero-title">升级 · 拖拉机</text>
+        <text class="hero-sub">四人两副牌 · 观战可翻任意玩家手牌</text>
+    </view>
+
+    <view class="card-panel">
+        <text class="field-label">你的昵称</text>
+        <input
+            class="field-input"
+            value="{{nickname}}"
+            placeholder="输入昵称"
+            placeholder-class="ph"
+            maxlength="8"
+            bindinput="onNick"
+        />
+    </view>
+
+    <button class="btn-primary" bindtap="onCreate">创建房间</button>
+
+    <button class="btn-ghost" wx:if="{{hasSave}}" bindtap="onResume">继续上一局 · 房间 {{saveCode}}</button>
+
+    <view class="card-panel">
+        <text class="field-label">房间号加入</text>
+        <view class="join-row">
+            <input
+                class="field-input code-input"
+                type="number"
+                maxlength="6"
+                value="{{joinCode}}"
+                placeholder="6 位房间号"
+                placeholder-class="ph"
+                bindinput="onCode"
+            />
+            <button class="btn-mini" bindtap="onJoin">加入</button>
+            <button class="btn-mini ghost" bindtap="onSpectate">观战</button>
+        </view>
+        <text class="tip" wx:if="{{!cloudReady}}">联机还没启用：把云开发环境 ID 填进 config.js 就能联机。现在先用上面的「创建房间」在本机试玩。</text>
+        <text class="tip ok" wx:else>输入好友发来的 6 位房间号：点「加入」坐进空位；点「观战」以观众身份进房，点头像即可翻看任意玩家手牌。</text>
+    </view>
+
+    <view class="rules">
+        <text class="rules-title">本局规则</text>
+        <text class="rule">两副牌 108 张，每人 25 张，底牌 8 张</text>
+        <text class="rule">亮主：单张级牌 → 一对级牌 → 一对小王 → 一对大王</text>
+        <text class="rule">牌型：单张、对子、拖拉机、甩牌；必须跟花色，有对子必须跟对子</text>
+        <text class="rule">5 / 10 / K 计分，末墩抠底翻倍</text>
+        <text class="rule">闲家 0 分庄家升 3 级，过 80 分闲家上台，打到 A 获胜</text>
+    </view>
+
+    <view class="footer">
+        <text class="footer-text">观战模式：进入牌桌后点任意玩家头像即可翻开他的手牌，再点一次收起，可同时看多人。</text>
+    </view>
+</view>

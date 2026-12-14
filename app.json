@@ -1,0 +1,16 @@
+{
+  "pages": [
+    "pages/index/index",
+    "pages/room/room"
+  ],
+  "window": {
+    "navigationBarTitleText": "升级 · 拖拉机",
+    "navigationBarBackgroundColor": "#12281d",
+    "navigationBarTextStyle": "white",
+    "backgroundColor": "#0d1a14",
+    "backgroundTextStyle": "dark"
+  },
+  "style": "v2",
+  "sitemapLocation": "sitemap.json",
+  "lazyCodeLoading": "requiredComponents"
+}

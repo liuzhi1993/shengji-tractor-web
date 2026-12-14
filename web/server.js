@@ -1,0 +1,574 @@
+/**
+ * 升级（拖拉机）网页版服务端 v2
+ *
+ * 单端口 HTTP：静态页面 + JSON API + 长轮询同步。
+ * 规则全部在服务端执行（引擎复用 public/engine.js），每个玩家只拿到自己的手牌，
+ * 观战者拿到全部手牌与底牌。房间状态放内存，附带 JSON 落盘兜底（重启可恢复）。
+ *
+ * 流程：建房/加入 → 大厅选座（决定队友）→ 各自准备 → 4 人全部准备自动发牌 → 出牌 → 结算
+ *
+ * 接口：
+ *   POST /api/create  { name }                    → { code, token, seat }
+ *   POST /api/join    { code, name, token? }      → { seat, token } | { error, spectate?, reason? }
+ *   POST /api/action  { code, token, action }     → { ok, version } | { ok:false, error }
+ *   GET  /api/state   ?code=&token=&role=&since=  → 长轮询，version 变了才返回
+ */
+
+const http = require('http');
+const fs = require('fs');
+const path = require('path');
+const E = require('./public/engine.js');
+
+const PORT = Number(process.env.PORT) || 3000;
+const PUBLIC_DIR = path.join(__dirname, 'public');
+const DATA_FILE = process.env.SHENGJI_DATA || path.join(__dirname, 'data', 'rooms.json');
+const LOG_DIR = path.join(path.dirname(DATA_FILE), 'logs');
+const NO_PERSIST = process.env.SHENGJI_NO_PERSIST === '1';
+const ROOM_TTL = 3 * 60 * 60 * 1000;
+const POLL_TIMEOUT = 20000;
+const MAX_BODY = 64 * 1024;
+const MAX_MEMBERS = 4;
+
+const rooms = new Map();
+
+const MIME = {
+    '.html': 'text/html; charset=utf-8',
+    '.js': 'application/javascript; charset=utf-8',
+    '.css': 'text/css; charset=utf-8',
+    '.json': 'application/json; charset=utf-8',
+    '.svg': 'image/svg+xml',
+    '.png': 'image/png',
+    '.ico': 'image/x-icon',
+};
+
+function clone(x) {
+    return JSON.parse(JSON.stringify(x));
+}
+
+function randomToken() {
+    return Math.random().toString(36).slice(2, 10) + Date.now().toString(36);
+}
+
+function randomCode() {
+    let code;
+    do {
+        code = String(Math.floor(Math.random() * 900000) + 100000);
+    } while (rooms.has(code));
+    return code;
+}
+
+function seatViews(room) {
+    const arr = [];
+    for (let i = 0; i < 4; i++) {
+        const m = room.members.find((x) => x.seat === i);
+        arr.push({
+            seat: i,
+            name: m ? m.name : '',
+            uid: m ? 'u' + i : '',
+            ready: !!(m && m.ready),
+        });
+    }
+    return arr;
+}
+
+function waitingGame(room) {
+    const seats = seatViews(room);
+    const g = E.createGame({
+        seatNames: seats.map((s, i) => s.name || '玩家' + (i + 1)),
+    });
+    g.phase = 'waiting';
+    return g;
+}
+
+/* ---------------- 落盘兜底 ---------------- */
+
+let saveTimer = null;
+
+function scheduleSave() {
+    if (NO_PERSIST || saveTimer) return;
+    saveTimer = setTimeout(() => {
+        saveTimer = null;
+        saveNow();
+    }, 400);
+    if (saveTimer.unref) saveTimer.unref();
+}
+
+function saveNow() {
+    if (NO_PERSIST) return;
+    try {
+        fs.mkdirSync(path.dirname(DATA_FILE), { recursive: true });
+        const arr = [];
+        for (const r of rooms.values()) {
+            arr.push({
+                code: r.code,
+                version: r.version,
+                status: r.status,
+                createdAt: r.createdAt,
+                updatedAt: r.updatedAt,
+                members: r.members,
+                game: r.game,
+                log: r.log,
+            });
+        }
+        fs.writeFileSync(DATA_FILE, JSON.stringify(arr));
+    } catch (e) {
+        // 落盘失败不影响游戏
+    }
+}
+
+// 每局结束把完整日志单独存一份（含发牌快照与每一步操作，可离线复盘）
+function saveLogFile(room) {
+    if (NO_PERSIST) return;
+    try {
+        fs.mkdirSync(LOG_DIR, { recursive: true });
+        const file = path.join(LOG_DIR, room.code + '.json');
+        fs.writeFileSync(
+            file,
+            JSON.stringify({
+                code: room.code,
+                savedAt: Date.now(),
+                seats: seatViews(room),
+                log: room.log,
+            })
+        );
+    } catch (e) {
+        // 忽略
+    }
+}
+
+function loadRooms() {
+    if (NO_PERSIST) return;
+    try {
+        const raw = fs.readFileSync(DATA_FILE, 'utf8');
+        const arr = JSON.parse(raw);
+        const now = Date.now();
+        arr.forEach((r) => {
+            if (!r || !r.code || !r.game || !Array.isArray(r.members)) return;
+            if (now - (r.updatedAt || 0) > ROOM_TTL) return;
+            r.waiters = new Set();
+            if (!r.log || !Array.isArray(r.log.rounds)) r.log = { rounds: [] };
+            rooms.set(r.code, r);
+        });
+    } catch (e) {
+        // 没有历史数据
+    }
+}
+
+/* ---------------- 房间 / 大厅 ---------------- */
+
+function createRoom(name) {
+    const code = randomCode();
+    const token = randomToken();
+    const room = {
+        code,
+        version: 1,
+        status: 'waiting',
+        createdAt: Date.now(),
+        updatedAt: Date.now(),
+        members: [{ token, name: name || '玩家', seat: -1, ready: false }],
+        game: null,
+        log: { rounds: [] },
+        waiters: new Set(),
+    };
+    room.game = waitingGame(room);
+    rooms.set(code, room);
+    scheduleSave();
+    return { code, token, seat: -1 };
+}
+
+function joinRoom(code, name, token) {
+    const room = rooms.get(code);
+    if (!room) return { error: '房间不存在，检查一下房间号' };
+
+    // 老玩家重连：token 对得上就回原座位/原准备状态
+    if (token) {
+        const mine = room.members.find((m) => m.token && m.token === token);
+        if (mine) return { seat: mine.seat, token: mine.token, rejoined: true };
+    }
+    if (room.status !== 'waiting') {
+        return { error: '这局已经开始了，可以点「观战」', spectate: true, reason: 'started' };
+    }
+    if (room.members.length >= MAX_MEMBERS) {
+        return { error: '房间已满，可以点「观战」', spectate: true, reason: 'full' };
+    }
+
+    const tk = randomToken();
+    room.members.push({ token: tk, name: name || '玩家', seat: -1, ready: false });
+    bump(room);
+    return { seat: -1, token: tk };
+}
+
+function startGame(room) {
+    const seats = seatViews(room);
+    room.game.seatNames = seats.map((s, i) => s.name || '玩家' + (i + 1));
+    E.dealRound(room.game);
+    room.status = 'playing';
+    room.log = { rounds: [{ round: room.game.round, deal: clone(room.game), steps: [] }] };
+}
+
+/* ---------------- 动作分发 ---------------- */
+
+function handleLobbyAction(room, member, action) {
+    const type = action.type;
+
+    if (type === 'sit') {
+        const seat = Number(action.seat);
+        if (!(seat >= 0 && seat < 4)) return { ok: false, message: '座位无效' };
+        const occ = room.members.find((m) => m.seat === seat && m !== member);
+        if (occ) return { ok: false, message: '这个座位已经有人了' };
+        if (member.seat === seat) return { ok: true };
+        member.seat = seat;
+        member.ready = false;
+        return { ok: true };
+    }
+
+    if (type === 'ready') {
+        if (member.seat < 0) return { ok: false, message: '先选一个座位' };
+        member.ready = !!action.value;
+        const allReady =
+            room.members.length === MAX_MEMBERS && room.members.every((m) => m.seat >= 0 && m.ready);
+        if (allReady) startGame(room);
+        return { ok: true };
+    }
+
+    if (type === 'leaveRoom') {
+        room.members = room.members.filter((m) => m !== member);
+        room.game = waitingGame(room);
+        return { ok: true };
+    }
+
+    return { ok: false, message: '牌局还没开始，先选座准备' };
+}
+
+function handleGameAction(room, member, action) {
+    const g = room.game;
+    const seat = member.seat;
+    const type = action.type;
+
+    if (type === 'leaveRoom') return { ok: true };
+    if (seat < 0) return { ok: false, message: '你没有座位' };
+
+    const curRound = () => room.log.rounds[room.log.rounds.length - 1];
+
+    if (type === 'bid') {
+        let opt = null;
+        if (action.option) {
+            const ctx = { trumpSuit: g.trumpSuit, levelRank: g.levelRank };
+            const opts = E.bidOptions(g.hands[seat], ctx);
+            const o = action.option;
+            opt = opts.find((x) => x.priority === o.priority && x.suit === o.suit && x.label === o.label);
+            if (!opt) return { ok: false, message: '亮主选项无效' };
+        }
+        const res = E.applyBid(g, seat, opt);
+        if (!res.ok) return res;
+        curRound().steps.push({
+            type: 'bid',
+            seat,
+            option: opt ? { priority: opt.priority, suit: opt.suit, cards: opt.cards, label: opt.label } : null,
+            trick: 0,
+        });
+        return { ok: true };
+    }
+
+    if (type === 'bury') {
+        const ids = (action.ids || []).slice();
+        const res = E.applyBury(g, seat, ids);
+        if (!res.ok) return res;
+        curRound().steps.push({ type: 'bury', seat, ids, trick: 0 });
+        return { ok: true };
+    }
+
+    if (type === 'play') {
+        const ids = (action.ids || []).slice();
+        // 墩号必须在出牌前算：第 4 张出完引擎会立刻把这一墩记进 history
+        const trickNo = g.history.length + 1;
+        const res = E.applyPlay(g, seat, ids);
+        if (!res.ok) return res;
+        curRound().steps.push({ type: 'play', seat, ids, trick: trickNo });
+        return { ok: true };
+    }
+
+    if (type === 'advance') {
+        if (!g.trick || !g.trick.done) return { ok: false, message: '这一墩还没打完' };
+        const winner = g.trick.winner;
+        const points = g.trick.points;
+        const trickNo = g.history.length;
+        const res = E.advanceTrick(g);
+        if (!res.ok) return res;
+        curRound().steps.push({ type: 'advance', seat, winner, points, trick: trickNo });
+        return { ok: true };
+    }
+
+    if (type === 'nextRound') {
+        if (!g.result) return { ok: false, message: '本局还没结束' };
+        if (g.result.gameOver) return { ok: false, message: '整局已结束' };
+        E.nextRound(g);
+        room.log.rounds.push({ round: g.round, deal: clone(g), steps: [] });
+        return { ok: true };
+    }
+
+    if (type === 'restart') {
+        // 回到大厅：保留座位，重置准备状态，重新选座/准备后开新一局
+        room.status = 'waiting';
+        room.members.forEach((m) => {
+            m.ready = false;
+        });
+        room.game = waitingGame(room);
+        room.log = { rounds: [] };
+        return { ok: true };
+    }
+
+    return { ok: false, message: '未知操作' };
+}
+
+// 按视角裁剪：玩家只看到自己的手牌（别人手牌长度保留、内容置空），观战者看全部
+// 日志：观战者随时可看；玩家要等本局结束（result/gameover）才下发，避免提前泄露底牌
+function viewOf(room, role, seat) {
+    const g = clone(room.game);
+    if (role !== 'spectator') {
+        for (let s = 0; s < 4; s++) {
+            if (s === seat) continue;
+            g.hands[s] = (g.hands[s] || []).map(() => null);
+        }
+        // 底牌：庄家在埋底/出牌后可以看底（埋底前是拿到的 8 张底牌，埋底后是自己扣的 8 张）；
+        // 亮主阶段（含第 2 局起庄家已确定时）仍不可见，避免提前泄露
+        const bankerCanSee =
+            g.bankerSeat === seat &&
+            (g.phase === 'bury' || g.phase === 'play' || g.phase === 'result' || g.phase === 'gameover');
+        if (!bankerCanSee) g.kitty = (g.kitty || []).map(() => null);
+    }
+    const out = {
+        code: room.code,
+        mode: 'cloud',
+        version: room.version,
+        status: room.status,
+        seats: seatViews(room),
+        members: room.members.map((m) => ({ name: m.name, seat: m.seat, ready: !!m.ready })),
+        game: g,
+    };
+    const phase = room.game && room.game.phase;
+    const canSeeLog = role === 'spectator' || phase === 'result' || phase === 'gameover';
+    if (canSeeLog && room.log && room.log.rounds.length) out.log = room.log;
+    return out;
+}
+
+function bump(room) {
+    room.version += 1;
+    room.updatedAt = Date.now();
+    notify(room);
+    scheduleSave();
+}
+
+/* ---------------- 长轮询 ---------------- */
+
+function notify(room) {
+    for (const w of Array.from(room.waiters)) {
+        if (room.version > w.since) finishWaiter(room, w);
+    }
+}
+
+function statePayload(room, viewer) {
+    return {
+        version: room.version,
+        room: viewOf(room, viewer.role, viewer.seat),
+        you: viewer,
+    };
+}
+
+// 长轮询返回时必须按「此刻」的成员表重新定位视角：
+// 等待期间玩家可能刚入座/换座，不能沿用发起请求时的旧座位号
+function viewerOf(room, role, token) {
+    if (role === 'spectator') return { role: 'spectator', seat: 0 };
+    const mine = token ? room.members.find((m) => m.token && m.token === token) : null;
+    return { role: 'player', seat: mine ? mine.seat : -1 };
+}
+
+function finishWaiter(room, w) {
+    if (w.done) return;
+    w.done = true;
+    clearTimeout(w.timer);
+    room.waiters.delete(w);
+    sendJson(w.res, 200, statePayload(room, viewerOf(room, w.role, w.token)));
+}
+
+/* ---------------- HTTP ---------------- */
+
+function sendJson(res, status, obj) {
+    if (res.writableEnded) return;
+    const body = JSON.stringify(obj);
+    res.writeHead(status, {
+        'Content-Type': 'application/json; charset=utf-8',
+        'Cache-Control': 'no-store',
+    });
+    res.end(body);
+}
+
+function readBody(req) {
+    return new Promise((resolve) => {
+        let size = 0;
+        const chunks = [];
+        req.on('data', (c) => {
+            size += c.length;
+            if (size > MAX_BODY) {
+                req.destroy();
+                return;
+            }
+            chunks.push(c);
+        });
+        req.on('end', () => {
+            try {
+                resolve(JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}'));
+            } catch (e) {
+                resolve({});
+            }
+        });
+        req.on('error', () => resolve({}));
+    });
+}
+
+function resolveViewer(room, url) {
+    const role = url.searchParams.get('role') === 'spectator' ? 'spectator' : 'player';
+    if (role === 'spectator') return { role, seat: 0 };
+    const token = url.searchParams.get('token') || '';
+    const mine = token ? room.members.find((m) => m.token && m.token === token) : null;
+    if (!mine) return null;
+    return { role: 'player', seat: mine.seat };
+}
+
+function handleApi(req, res, url) {
+    const pathname = url.pathname;
+
+    if (req.method === 'GET' && pathname === '/api/state') {
+        const code = url.searchParams.get('code') || '';
+        const room = rooms.get(code);
+        if (!room) return sendJson(res, 404, { error: '房间不存在' });
+        const viewer = resolveViewer(room, url);
+        if (!viewer) return sendJson(res, 403, { error: '你不在这个房间里' });
+        const since = Number(url.searchParams.get('since') || 0);
+
+        if (room.version > since) {
+            return sendJson(res, 200, statePayload(room, viewer));
+        }
+        const w = {
+            res,
+            role: viewer.role,
+            token: url.searchParams.get('token') || '',
+            since,
+            done: false,
+            timer: null,
+        };
+        w.timer = setTimeout(() => {
+            if (!w.done) finishWaiter(room, w);
+        }, POLL_TIMEOUT);
+        if (w.timer.unref) w.timer.unref();
+        room.waiters.add(w);
+        req.on('close', () => {
+            if (w.done) return;
+            w.done = true;
+            clearTimeout(w.timer);
+            room.waiters.delete(w);
+        });
+        return;
+    }
+
+    if (req.method === 'POST' && pathname === '/api/create') {
+        return readBody(req).then((body) => {
+            const name = String(body.name || '').trim().slice(0, 8);
+            sendJson(res, 200, createRoom(name));
+        });
+    }
+
+    if (req.method === 'POST' && pathname === '/api/join') {
+        return readBody(req).then((body) => {
+            const code = String(body.code || '').trim();
+            const name = String(body.name || '').trim().slice(0, 8);
+            const token = String(body.token || '');
+            sendJson(res, 200, joinRoom(code, name, token));
+        });
+    }
+
+    if (req.method === 'POST' && pathname === '/api/action') {
+        return readBody(req).then((body) => {
+            const room = rooms.get(String(body.code || ''));
+            if (!room) return sendJson(res, 404, { ok: false, error: '房间不存在' });
+            const token = String(body.token || '');
+            const member = token ? room.members.find((m) => m.token && m.token === token) : null;
+            if (!member) return sendJson(res, 403, { ok: false, error: '你不在这个房间里' });
+
+            const action = body.action || {};
+            const result =
+                room.status === 'waiting'
+                    ? handleLobbyAction(room, member, action)
+                    : handleGameAction(room, member, action);
+            if (!result.ok) {
+                return sendJson(res, 200, { ok: false, error: result.message || '操作失败' });
+            }
+            bump(room);
+            if (room.status === 'playing' && (room.game.phase === 'result' || room.game.phase === 'gameover')) {
+                saveLogFile(room);
+            }
+            sendJson(res, 200, { ok: true, version: room.version });
+        });
+    }
+
+    sendJson(res, 404, { error: 'not found' });
+}
+
+function serveStatic(req, res, url) {
+    let rel = decodeURIComponent(url.pathname);
+    if (rel === '/') rel = '/index.html';
+    const file = path.join(PUBLIC_DIR, path.normalize(rel));
+    if (file.indexOf(PUBLIC_DIR) !== 0) {
+        res.writeHead(403);
+        return res.end('forbidden');
+    }
+    fs.readFile(file, (err, buf) => {
+        if (err) {
+            res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
+            return res.end('not found');
+        }
+        const ext = path.extname(file).toLowerCase();
+        res.writeHead(200, {
+            'Content-Type': MIME[ext] || 'application/octet-stream',
+            'Cache-Control': ext === '.html' ? 'no-cache' : 'public, max-age=300',
+        });
+        res.end(buf);
+    });
+}
+
+function createApp() {
+    return http.createServer((req, res) => {
+        const url = new URL(req.url, 'http://localhost');
+        if (url.pathname.indexOf('/api/') === 0) {
+            Promise.resolve(handleApi(req, res, url)).catch(() => sendJson(res, 500, { error: 'server error' }));
+            return;
+        }
+        if (req.method !== 'GET' && req.method !== 'HEAD') {
+            res.writeHead(405);
+            return res.end();
+        }
+        serveStatic(req, res, url);
+    });
+}
+
+function sweep() {
+    const now = Date.now();
+    let removed = 0;
+    for (const [code, room] of rooms.entries()) {
+        if (now - room.updatedAt > ROOM_TTL && room.waiters.size === 0) {
+            rooms.delete(code);
+            removed++;
+        }
+    }
+    if (removed) scheduleSave();
+}
+
+if (require.main === module) {
+    loadRooms();
+    setInterval(sweep, 10 * 60 * 1000).unref();
+    createApp().listen(PORT, '0.0.0.0', () => {
+        console.log('shengji web listening on ' + PORT);
+    });
+}
+
+module.exports = { createApp, rooms, createRoom, joinRoom };

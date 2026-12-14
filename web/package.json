@@ -1,0 +1,10 @@
+{
+  "name": "shengji-web",
+  "version": "1.0.0",
+  "private": true,
+  "description": "升级（拖拉机）网页版：四人两副牌 + 观战翻牌",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js"
+  }
+}

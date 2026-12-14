@@ -1,0 +1,243 @@
+/**
+ * 把引擎状态翻译成页面可直接渲染的数据。
+ * WXML 里不能做函数调用，所以所有文案、样式标记都在这里算好。
+ */
+
+var E = require('./engine.js');
+
+var RELS = ['bottom', 'right', 'top', 'left'];
+
+function relOf(seat, viewer) {
+    var d = ((seat - viewer) % 4 + 4) % 4;
+    return RELS[d];
+}
+
+function cardView(id, ctx, extra) {
+    var c = E.parseCard(id);
+    var v = {
+        id: id,
+        text: E.cardText(c),
+        red: E.isRed(c),
+        trump: E.isTrump(c, ctx),
+        joker: c.suit === 'J',
+        pts: E.cardPoints(c),
+        selected: false,
+    };
+    if (extra) {
+        for (var k in extra) v[k] = extra[k];
+    }
+    return v;
+}
+
+function phaseTextOf(game) {
+    if (game.phase === 'waiting') return '等待开局';
+    if (game.phase === 'bidding') return '亮主';
+    if (game.phase === 'bury') return '庄家埋底';
+    if (game.phase === 'play') return '出牌';
+    if (game.phase === 'result') return '本局结束';
+    if (game.phase === 'gameover') return '整局结束';
+    return '';
+}
+
+function buildView(room, opts) {
+    var game = room.game;
+    var viewer = typeof opts.viewerSeat === 'number' ? opts.viewerSeat : 0;
+    var spectator = !!opts.spectator;
+    var selected = opts.selected || [];
+    var revealed = opts.revealed || [];
+    var ctx = { trumpSuit: game.trumpSuit, levelRank: game.levelRank };
+
+    var viewerTeam = E.teamOf(viewer);
+    var names = (room.seats || []).map(function (s, i) {
+        return (s && s.name) || E.seatName(game, i);
+    });
+
+    var trick = game.trick;
+    var playedBySeat = {};
+    if (trick) {
+        for (var i = 0; i < trick.plays.length; i++) {
+            var p = trick.plays[i];
+            playedBySeat[p.seat] = p.cards.map(function (id) {
+                return cardView(id, ctx);
+            });
+        }
+    }
+
+    var seated = 0;
+    for (var c = 0; c < 4; c++) {
+        if (room.seats && room.seats[c] && room.seats[c].uid) seated++;
+    }
+
+    var seats = [];
+    for (var s = 0; s < 4; s++) {
+        var hand = game.hands[s] || [];
+        seats.push({
+            seat: s,
+            name: names[s] || '玩家' + (s + 1),
+            shortName: (names[s] || '玩家').slice(0, 1),
+            joined: !!(room.seats && room.seats[s] && room.seats[s].uid),
+            rel: relOf(s, viewer),
+            count: hand.length,
+            isTurn: game.phase === 'play' && game.turn === s && !(trick && trick.done),
+            isBanker: game.bankerSeat === s,
+            isSelf: s === viewer,
+            isTeamMate: E.teamOf(s) === viewerTeam && s !== viewer,
+            isRevealed: revealed.indexOf(s) >= 0,
+            played: playedBySeat[s] || [],
+            isWinner: !!(trick && trick.done && trick.winner === s),
+            hasPlayed: !!playedBySeat[s],
+        });
+    }
+
+    var byRel = {};
+    for (var q = 0; q < seats.length; q++) byRel[seats[q].rel] = seats[q];
+
+    var myHand = [];
+    if (!spectator) {
+        myHand = E.sortHand(game.hands[viewer] || [], ctx).map(function (id) {
+            return cardView(id, ctx, { selected: selected.indexOf(id) >= 0 });
+        });
+    }
+
+    // 亮主选项
+    var bidOptions = [];
+    var canBid = false;
+    if (game.phase === 'bidding' && !spectator && game.bid.acted.indexOf(viewer) < 0) {
+        canBid = true;
+        var bestPrio = game.bid.best ? game.bid.best.priority : 0;
+        bidOptions = E
+            .bidOptions(game.hands[viewer] || [], ctx)
+            .filter(function (o) {
+                return o.priority > bestPrio;
+            })
+            .sort(function (a, b) {
+                return b.priority - a.priority;
+            });
+    }
+
+    var bidText = game.bid.best
+        ? names[game.bid.best.seat] + ' ' + game.bid.best.label
+        : '尚无人亮主';
+    var bidActedText = game.bid.acted
+        .map(function (x) {
+            return names[x];
+        })
+        .join('、');
+
+    var revealPanels = [];
+    for (var r = 0; r < revealed.length; r++) {
+        var rs = revealed[r];
+        if (rs < 0 || rs > 3) continue;
+        revealPanels.push({
+            seat: rs,
+            name: names[rs],
+            count: (game.hands[rs] || []).length,
+            cards: E.sortHand(game.hands[rs] || [], ctx).map(function (id) {
+                return cardView(id, ctx);
+            }),
+        });
+    }
+
+    var result = null;
+    if (game.result) {
+        var g = game.result;
+        var upIsMine = g.upTeam === viewerTeam;
+        result = {
+            defenderPoints: g.defenderPoints,
+            collected: g.collected,
+            kittyPoints: g.kittyPoints,
+            kittyBonus: g.kittyBonus,
+            upCount: g.upCount,
+            upIsMine: upIsMine,
+            upTeamText: g.upTeam === viewerTeam ? '我方' : '对方',
+            bankerIsMine: g.bankerTeam === viewerTeam,
+            levelText: E.levelText(g.levelAfter),
+            gameOver: g.gameOver,
+            winnerIsMine: g.gameOver ? g.winnerTeam === viewerTeam : false,
+            summary:
+                '闲家得 ' +
+                g.defenderPoints +
+                ' 分，' +
+                (g.upTeam === g.bankerTeam ? '庄家方' : '闲家方') +
+                ' 升 ' +
+                g.upCount +
+                ' 级',
+        };
+    }
+
+    var trickInfo = {        active: !!trick,
+        done: !!(trick && trick.done),
+        winnerName: trick && trick.done ? names[trick.winner] : '',
+        winnerSeat: trick && trick.done ? trick.winner : -1,
+        points: trick && trick.done ? trick.points : 0,
+        size: trick ? trick.size : 0,
+        groupText: trick ? (trick.group === 'T' ? '主牌' : E.SUIT_TEXT[trick.group]) : '',
+    };
+
+    var canPlay = game.phase === 'play' && !spectator && game.turn === viewer && !(trick && trick.done);
+    var canBury = game.phase === 'bury' && !spectator && game.bankerSeat === viewer;
+    var canAdvance = !!(game.phase === 'play' && trick && trick.done);
+    // 联机时收墩展示由收墩者负责推进（其他人等同步），观战者不推进
+    if (canAdvance && room.mode === 'cloud') {
+        canAdvance = !spectator && viewer === trick.winner;
+    }
+
+    var actHint = '';
+    if (game.phase === 'waiting') actHint = '等待玩家加入（' + seated + '/4）';
+    else if (game.phase === 'bidding') actHint = spectator ? '观战中' : canBid ? '选择亮主或过' : '等待其他人亮主';
+    else if (game.phase === 'bury') actHint = canBury ? '请扣 8 张底牌（已选 ' + selected.length + ' 张）' : '庄家正在埋底';
+    else if (game.phase === 'play') {
+        if (trick && trick.done) actHint = '点击继续进入下一墩';
+        else if (canPlay) actHint = trick ? '需要出 ' + trick.size + ' 张' : '你先出牌';
+        else actHint = '等待 ' + (names[game.turn] || '') + ' 出牌';
+    } else if (game.phase === 'result') actHint = '本局结束';
+
+    return {
+        code: room.code,
+        isDemo: room.mode === 'local',
+        online: room.mode === 'cloud',
+        seatedCount: seated,
+        mySeat: viewer,
+        round: game.round,
+        levelText: E.levelText(game.levelRank),
+        levelRaw: game.levelRank,
+        trumpText: game.trumpSuit ? (game.trumpSuit === 'NT' ? '无主' : E.SUIT_TEXT[game.trumpSuit]) : '未定',
+        trumpRed: game.trumpSuit === 'H' || game.trumpSuit === 'D',
+        phase: game.phase,
+        phaseText: phaseTextOf(game),
+        turnName: names[game.turn] || '',
+        seats: seats,
+        seatOrder: [viewer, (viewer + 1) % 4, (viewer + 2) % 4, (viewer + 3) % 4],
+        topSeat: byRel.top,
+        leftSeat: byRel.left,
+        rightSeat: byRel.right,
+        bottomSeat: byRel.bottom,
+        myHand: myHand,
+        handCount: myHand.length,
+        selected: selected,
+        selectedCount: selected.length,
+        canBid: canBid,
+        bidOptions: bidOptions,
+        bidText: bidText,
+        bidActedText: bidActedText,
+        canBury: canBury,
+        canPlay: canPlay,
+        canAdvance: canAdvance,
+        actHint: actHint,
+        trick: trickInfo,
+        result: result,
+        revealPanels: revealPanels,
+        myTeamText: '我方 ' + game.collected[viewerTeam] + ' 分 · 对方 ' + game.collected[1 - viewerTeam] + ' 分',
+        bankerName: game.bankerSeat === null ? '未定' : names[game.bankerSeat],
+        log: (game.log || []).slice(0, 6),
+        spectator: spectator,
+        viewerSeat: viewer,
+        version: room.version,
+    };
+}
+
+module.exports = {
+    buildView: buildView,
+    cardView: cardView,
+    relOf: relOf,
+};

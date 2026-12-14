@@ -1,0 +1,200 @@
+<template name="seatBox">
+    <view class="seat {{rel}}" data-seat="{{seat}}" bindtap="onAvatar">
+        <view class="avatar {{isBanker ? 'banker' : ''}} {{isTurn ? 'is-turn' : ''}} {{isRevealed ? 'revealed' : ''}}">
+            <text class="avatar-text">{{shortName}}</text>
+            <text class="avatar-count">{{count}}</text>
+            <text class="avatar-flag" wx:if="{{isBanker}}">庄</text>
+        </view>
+        <text class="seat-name">{{name}}</text>
+        <view class="played" wx:if="{{played.length}}">
+            <view
+                class="mini-card {{c.red ? 'red' : ''}} {{c.trump ? 'trump' : ''}} {{isWinner ? 'win' : ''}}"
+                wx:for="{{played}}"
+                wx:for-item="c"
+                wx:key="id"
+            >
+                <text class="mini-text">{{c.text}}</text>
+            </view>
+        </view>
+    </view>
+</template>
+
+<view class="page">
+    <view class="topbar">
+        <view class="tb-left">
+            <text class="tb-code">房间 {{v.code}}</text>
+            <text class="tb-meta">第 {{v.round}} 局 · 打 {{v.levelText}} · {{v.myTeamText}}</text>
+        </view>
+        <view class="tb-right">
+            <view class="trump-chip {{v.trumpRed ? 'red' : ''}}">
+                <text class="trump-label">主</text>
+                <text class="trump-value">{{v.trumpText}}</text>
+            </view>
+            <text class="leave" bindtap="onLeave">退出</text>
+        </view>
+    </view>
+
+    <view class="demo-banner" wx:if="{{v.isDemo}}">本机试玩 · 四个座位在本机轮流操作</view>
+
+    <view class="viewer-bar" wx:if="{{v.isDemo}}">
+        <view
+            class="vbtn {{viewerSeat === item.seat && !spectator ? 'on' : ''}}"
+            wx:for="{{v.seats}}"
+            wx:key="seat"
+            data-seat="{{item.seat}}"
+            bindtap="onSwitchSeat"
+        >{{item.name}}</view>
+        <view class="vbtn {{spectator ? 'on' : ''}}" bindtap="onSpectate">观战</view>
+    </view>
+
+    <view class="waiting" wx:if="{{v.phase === 'waiting'}}">
+        <text class="waiting-label">房 间 号</text>
+        <text class="waiting-code">{{v.code}}</text>
+        <text class="waiting-sub">4 人坐满自动发牌 · 当前 {{v.seatedCount}}/4</text>
+        <view class="waiting-seats">
+            <view class="waiting-seat {{item.joined ? 'on' : ''}}" wx:for="{{v.seats}}" wx:key="seat">
+                <text class="ws-name">{{item.joined ? item.name : '空位'}}</text>
+            </view>
+        </view>
+        <button class="act-btn gold full" open-type="share">邀请好友</button>
+        <text class="waiting-tip">好友在首页输入房间号点「加入」；想围观的人点「观战」，进房后点头像可翻看任意玩家手牌</text>
+    </view>
+
+    <view class="table" wx:if="{{v.phase !== 'waiting'}}">
+        <view class="cell tl"></view>
+        <view class="cell tc">
+            <template wx:if="{{v.topSeat}}" is="seatBox" data="{{...v.topSeat}}" />
+        </view>
+        <view class="cell tr"></view>
+
+        <view class="cell ml">
+            <template wx:if="{{v.leftSeat}}" is="seatBox" data="{{...v.leftSeat}}" />
+        </view>
+        <view class="cell mc">
+            <view class="center">
+                <text class="center-phase">{{v.phaseText}}</text>
+                <text class="center-hint">{{v.actHint}}</text>
+                <view class="center-trick" wx:if="{{v.trick && v.trick.done}}">
+                    <text class="center-trick-text">本墩 {{v.trick.points}} 分</text>
+                    <text class="center-trick-text">{{v.trick.winnerName}} 收</text>
+                </view>
+            </view>
+        </view>
+        <view class="cell mr">
+            <template wx:if="{{v.rightSeat}}" is="seatBox" data="{{...v.rightSeat}}" />
+        </view>
+
+        <view class="cell bl"></view>
+        <view class="cell bc">
+            <template wx:if="{{v.bottomSeat}}" is="seatBox" data="{{...v.bottomSeat}}" />
+        </view>
+        <view class="cell br"></view>
+    </view>
+
+    <view class="bid-bar" wx:if="{{v.phase === 'bidding'}}">
+        <text class="bid-text">{{v.bidText}}</text>
+        <text class="bid-acted" wx:if="{{v.bidActedText}}">已表态：{{v.bidActedText}}</text>
+    </view>
+
+    <view class="hand-area" wx:if="{{v.phase !== 'waiting'}}">
+        <view class="hand-head">
+            <text class="hand-count" wx:if="{{!v.spectator}}">手牌 {{v.handCount}} 张 · 庄家 {{v.bankerName}}</text>
+            <text class="hand-count" wx:else>观战视角 · 点上方头像翻看手牌</text>
+        </view>
+        <scroll-view class="hand-scroll" scroll-x="{{true}}" show-scrollbar="{{false}}">
+            <view class="hand" wx:if="{{!v.spectator}}">
+                <view
+                    class="card {{item.red ? 'red' : ''}} {{item.trump ? 'trump' : ''}} {{item.selected ? 'sel' : ''}} {{item.joker ? 'joker' : ''}}"
+                    wx:for="{{v.myHand}}"
+                    wx:key="id"
+                    data-id="{{item.id}}"
+                    bindtap="onSelectCard"
+                >
+                    <text class="card-text">{{item.text}}</text>
+                    <text class="card-pts" wx:if="{{item.pts}}">{{item.pts}}</text>
+                </view>
+            </view>
+            <view class="hand-empty" wx:else>
+                <text class="hand-empty-text">点任意玩家头像 → 显示他的手牌；再点一次 → 收起。可以同时翻开多人。</text>
+            </view>
+        </scroll-view>
+    </view>
+
+    <view class="actions" wx:if="{{v.phase !== 'waiting'}}">
+        <text class="act-hint">{{v.actHint}}</text>
+
+        <view class="act-row" wx:if="{{v.phase === 'bidding' && v.canBid}}">
+            <button
+                class="act-btn gold"
+                wx:for="{{v.bidOptions}}"
+                wx:key="label"
+                data-index="{{index}}"
+                bindtap="onBid"
+            >{{item.label}}</button>
+            <button class="act-btn" bindtap="onPass">不亮</button>
+        </view>
+
+        <view class="act-row" wx:if="{{v.phase === 'bidding' && v.isDemo}}">
+            <button class="act-btn ghost" bindtap="onPassRest">其余人都不亮</button>
+        </view>
+
+        <view class="act-row" wx:if="{{v.phase === 'bury' && v.canBury}}">
+            <button class="act-btn gold" bindtap="onBury">扣底 {{v.selectedCount}}/8</button>
+        </view>
+
+        <view class="act-row" wx:if="{{v.canPlay}}">
+            <button class="act-btn gold" bindtap="onPlay">出牌 {{v.selectedCount}} 张</button>
+        </view>
+
+        <view class="act-row" wx:if="{{v.canAdvance}}">
+            <button class="act-btn gold" bindtap="onAdvance">继续</button>
+        </view>
+    </view>
+
+    <view class="reveal-mask" wx:if="{{v.revealPanels.length > 0}}" bindtap="onCloseAllReveal"></view>
+    <view class="reveal-layer" wx:if="{{v.revealPanels.length > 0}}">
+        <scroll-view class="reveal-scroll" scroll-y="{{true}}">
+            <view class="reveal-panel" wx:for="{{v.revealPanels}}" wx:key="seat">
+                <view class="reveal-head">
+                    <text class="reveal-name">{{item.name}} · {{item.count}} 张</text>
+                    <text class="reveal-close" data-seat="{{item.seat}}" bindtap="onCloseReveal">收起</text>
+                </view>
+                <view class="reveal-cards">
+                    <view
+                        class="mini-card big {{c.red ? 'red' : ''}} {{c.trump ? 'trump' : ''}}"
+                        wx:for="{{item.cards}}"
+                        wx:for-item="c"
+                        wx:key="id"
+                    >
+                        <text class="mini-text">{{c.text}}</text>
+                    </view>
+                </view>
+            </view>
+        </scroll-view>
+    </view>
+
+    <view class="mask" wx:if="{{showResult && v.result}}">
+        <view class="result-card">
+            <text class="result-title">{{v.result.gameOver ? '整局结束' : '第 ' + v.round + ' 局结束'}}</text>
+
+            <view class="result-row">
+                <text class="rl">闲家得分</text>
+                <text class="rv">{{v.result.defenderPoints}} 分</text>
+            </view>
+            <view class="result-row">
+                <text class="rl">底牌</text>
+                <text class="rv">{{v.result.kittyPoints}} 分 · 抠底 +{{v.result.kittyBonus}}</text>
+            </view>
+            <view class="result-row">
+                <text class="rl">升级</text>
+                <text class="rv">{{v.result.upTeamText}} 升 {{v.result.upCount}} 级 → 打 {{v.result.levelText}}</text>
+            </view>
+
+            <text class="result-summary">{{v.result.summary}}</text>
+
+            <button class="act-btn gold full" wx:if="{{!v.result.gameOver}}" bindtap="onNextRound">继续下一局</button>
+            <button class="act-btn gold full" wx:else bindtap="onRestartGame">重新开一局</button>
+            <button class="act-btn ghost full" bindtap="onLeave">回到首页</button>
+        </view>
+    </view>
+</view>
