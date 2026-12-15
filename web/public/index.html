@@ -2,8 +2,14 @@
 <html lang="zh-CN">
     <head>
         <meta charset="utf-8" />
-        <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no" />
+        <meta
+            name="viewport"
+            content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover"
+        />
         <meta name="theme-color" content="#0d1a14" />
+        <meta name="apple-mobile-web-app-capable" content="yes" />
+        <meta name="mobile-web-app-capable" content="yes" />
+        <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
         <title>升级 · 拖拉机</title>
         <link rel="stylesheet" href="/style.css" />
         <script
@@ -13,6 +19,14 @@
     </head>
     <body>
         <div id="stage"></div>
+        <div id="rotate-hint" class="rotate-hint">
+            <div class="rh-box">
+                <div class="rh-icon">▭</div>
+                <div class="rh-title">请横屏游玩</div>
+                <div class="rh-sub">旋转手机到横屏，牌桌会自动适应屏幕</div>
+                <button class="rh-btn" id="rotate-hint-close">仍要竖屏查看</button>
+            </div>
+        </div>
         <div id="toast" class="toast"></div>
         <script src="/engine.js"></script>
         <script src="/view.js"></script>

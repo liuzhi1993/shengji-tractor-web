@@ -28,6 +28,10 @@ const ROOM_TTL = 3 * 60 * 60 * 1000;
 const POLL_TIMEOUT = 20000;
 const MAX_BODY = 64 * 1024;
 const MAX_MEMBERS = 4;
+// 亮主阶段：发牌后无人亮主的等待时间；有人亮牌后留给其他人反主的时间；埋底超时
+const BID_FIRST_MS = 15000;
+const BID_REVERSE_MS = 10000;
+const BURY_MS = 20000;
 
 const rooms = new Map();
 
@@ -108,6 +112,7 @@ function saveNow() {
                 members: r.members,
                 game: r.game,
                 log: r.log,
+                deadline: r.deadline || null,
             });
         }
         fs.writeFileSync(DATA_FILE, JSON.stringify(arr));
@@ -147,6 +152,11 @@ function loadRooms() {
             if (now - (r.updatedAt || 0) > ROOM_TTL) return;
             r.waiters = new Set();
             if (!r.log || !Array.isArray(r.log.rounds)) r.log = { rounds: [] };
+            // 恢复的房间若正处于亮主/埋底阶段但没有倒计时，补一个，避免卡死
+            if (r.status === 'playing' && r.game) {
+                if (r.game.phase === 'bidding' && !r.deadline) armBid(r, BID_FIRST_MS);
+                else if (r.game.phase === 'bury' && !r.deadline) armBury(r, BURY_MS);
+            }
             rooms.set(r.code, r);
         });
     } catch (e) {
@@ -198,12 +208,67 @@ function joinRoom(code, name, token) {
     return { seat: -1, token: tk };
 }
 
+/* ---------------- 阶段倒计时 ---------------- */
+// room.deadline = { type:'bid'|'bury', at:<ms> }，随房间持久化；统一 tick 到点推进，重启可恢复
+
+function armBid(room, ms) {
+    room.deadline = { type: 'bid', at: Date.now() + ms };
+}
+function armBury(room, ms) {
+    room.deadline = { type: 'bury', at: Date.now() + ms };
+}
+function clearDeadline(room) {
+    room.deadline = null;
+}
+
+// 超时自动扣底：从庄家手牌里挑副牌（非主牌）中点数最小的 8 张；不足则再从主牌里从小到大补
+function autoBuryIds(game) {
+    const seat = game.bankerSeat;
+    const ctx = { trumpSuit: game.trumpSuit, levelRank: game.levelRank };
+    const hand = (game.hands[seat] || []).map(E.parseCard);
+    const suitOrder = { S: 0, H: 1, C: 2, D: 3, J: 4 };
+    hand.sort((a, b) => {
+        const ta = E.isTrump(a, ctx) ? 1 : 0;
+        const tb = E.isTrump(b, ctx) ? 1 : 0;
+        if (ta !== tb) return ta - tb; // 副牌优先
+        if (a.rank !== b.rank) return a.rank - b.rank; // 从小到大
+        return suitOrder[a.suit] - suitOrder[b.suit];
+    });
+    return hand.slice(0, 8).map((c) => c.id);
+}
+
+function fireDeadline(room) {
+    const d = room.deadline;
+    if (!d || room.status !== 'playing') return;
+    const g = room.game;
+    if (d.type === 'bid' && g.phase === 'bidding') {
+        // 无人亮主 → 直接无主结算庄家；有人亮牌但无人反 → 锁定当前亮主
+        E.finishBidding(g);
+        const cur = room.log.rounds[room.log.rounds.length - 1];
+        if (cur) cur.steps.push({ type: 'finishBid', seat: null, trick: 0 });
+        armBury(room, BURY_MS);
+        bump(room);
+    } else if (d.type === 'bury' && g.phase === 'bury') {
+        const ids = autoBuryIds(g);
+        const res = E.applyBury(g, g.bankerSeat, ids);
+        if (res.ok) {
+            const cur = room.log.rounds[room.log.rounds.length - 1];
+            if (cur) cur.steps.push({ type: 'bury', seat: g.bankerSeat, ids, trick: 0, auto: true });
+        }
+        clearDeadline(room);
+        bump(room);
+    } else {
+        clearDeadline(room);
+    }
+}
+
 function startGame(room) {
     const seats = seatViews(room);
     room.game.seatNames = seats.map((s, i) => s.name || '玩家' + (i + 1));
     E.dealRound(room.game);
     room.status = 'playing';
     room.log = { rounds: [{ round: room.game.round, deal: clone(room.game), steps: [] }] };
+    armBid(room, BID_FIRST_MS);
 }
 
 /* ---------------- 动作分发 ---------------- */
@@ -259,6 +324,7 @@ function handleGameAction(room, member, action) {
             opt = opts.find((x) => x.priority === o.priority && x.suit === o.suit && x.label === o.label);
             if (!opt) return { ok: false, message: '亮主选项无效' };
         }
+        const wasBidding = g.phase === 'bidding';
         const res = E.applyBid(g, seat, opt);
         if (!res.ok) return res;
         curRound().steps.push({
@@ -267,6 +333,9 @@ function handleGameAction(room, member, action) {
             option: opt ? { priority: opt.priority, suit: opt.suit, cards: opt.cards, label: opt.label } : null,
             trick: 0,
         });
+        // 有人亮/反主成功：给还没表态的人 10 秒反主窗口；若已进埋底则改为 20 秒扣底倒计时
+        if (wasBidding && g.phase === 'bury') armBury(room, BURY_MS);
+        else if (opt && g.phase === 'bidding') armBid(room, BID_REVERSE_MS);
         return { ok: true };
     }
 
@@ -275,6 +344,7 @@ function handleGameAction(room, member, action) {
         const res = E.applyBury(g, seat, ids);
         if (!res.ok) return res;
         curRound().steps.push({ type: 'bury', seat, ids, trick: 0 });
+        clearDeadline(room);
         return { ok: true };
     }
 
@@ -304,6 +374,8 @@ function handleGameAction(room, member, action) {
         if (g.result.gameOver) return { ok: false, message: '整局已结束' };
         E.nextRound(g);
         room.log.rounds.push({ round: g.round, deal: clone(g), steps: [] });
+        if (g.phase === 'bidding') armBid(room, BID_FIRST_MS);
+        else clearDeadline(room);
         return { ok: true };
     }
 
@@ -315,6 +387,7 @@ function handleGameAction(room, member, action) {
         });
         room.game = waitingGame(room);
         room.log = { rounds: [] };
+        clearDeadline(room);
         return { ok: true };
     }
 
@@ -345,6 +418,9 @@ function viewOf(room, role, seat) {
         seats: seatViews(room),
         members: room.members.map((m) => ({ name: m.name, seat: m.seat, ready: !!m.ready })),
         game: g,
+        deadline: room.deadline
+            ? { type: room.deadline.type, at: room.deadline.at, serverNow: Date.now() }
+            : null,
     };
     const phase = room.game && room.game.phase;
     const canSeeLog = role === 'spectator' || phase === 'result' || phase === 'gameover';
@@ -536,7 +612,26 @@ function serveStatic(req, res, url) {
     });
 }
 
+let tickStarted = false;
+function startDeadlineTick() {
+    if (tickStarted) return;
+    tickStarted = true;
+    setInterval(() => {
+        const now = Date.now();
+        for (const room of rooms.values()) {
+            if (room.deadline && room.status === 'playing' && now >= room.deadline.at) {
+                try {
+                    fireDeadline(room);
+                } catch (e) {
+                    clearDeadline(room);
+                }
+            }
+        }
+    }, 250);
+}
+
 function createApp() {
+    startDeadlineTick();
     return http.createServer((req, res) => {
         const url = new URL(req.url, 'http://localhost');
         if (url.pathname.indexOf('/api/') === 0) {

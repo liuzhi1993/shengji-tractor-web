@@ -87,6 +87,12 @@ function buildView(room, opts) {
             played: playedBySeat[s] || [],
             isWinner: !!(trick && trick.done && trick.winner === s),
             hasPlayed: !!playedBySeat[s],
+            bidMark: game.bid && game.bid.best && game.bid.best.seat === s
+                ? {
+                      text: game.bid.best.suit === 'NT' ? '无' : E.SUIT_TEXT[game.bid.best.suit],
+                      red: game.bid.best.suit === 'H' || game.bid.best.suit === 'D',
+                  }
+                : null,
         });
     }
 
@@ -126,6 +132,50 @@ function buildView(room, opts) {
             .sort(function (a, b) {
                 return b.priority - a.priority;
             });
+    }
+
+    // 牌面上方的亮主按钮：大王 / 小王 / ♠ / ♥ / ♣ / ♦
+    // 只有玩家本人、亮主阶段、尚未表态时可选；「能亮」= 有对应牌且力度能压过当前亮主
+    var bidButtons = [];
+    if (game.phase === 'bidding' && !spectator && game.bid.acted.indexOf(viewer) < 0) {
+        var bestPrio = game.bid.best ? game.bid.best.priority : 0;
+        var defs = [
+            { key: 'BJ', symbol: '大王', cls: 'jbig', priority: 4, suit: 'NT' },
+            { key: 'SJ', symbol: '小王', cls: 'jsmall', priority: 3, suit: 'NT' },
+            { key: 'S', symbol: '♠', cls: 'black', priority: 2, suit: 'S' },
+            { key: 'H', symbol: '♥', cls: 'red', priority: 2, suit: 'H' },
+            { key: 'C', symbol: '♣', cls: 'black', priority: 2, suit: 'C' },
+            { key: 'D', symbol: '♦', cls: 'red', priority: 2, suit: 'D' },
+        ];
+        var allOpts = E.bidOptions(game.hands[viewer] || [], ctx);
+        for (var bi = 0; bi < defs.length; bi++) {
+            var def = defs[bi];
+            // 该按钮对应的最优选项（同花色取力度最高：对子 > 单张）
+            var match = null;
+            for (var oi = 0; oi < allOpts.length; oi++) {
+                var o = allOpts[oi];
+                var keyOk = def.key === 'BJ' || def.key === 'SJ'
+                    ? o.suit === 'NT' && o.priority === def.priority
+                    : o.suit === def.suit;
+                if (!keyOk) continue;
+                if (!match || o.priority > match.priority) match = o;
+            }
+            var enabled = !!match && match.priority > bestPrio;
+            var label;
+            if (def.key === 'BJ') label = match && match.priority === 4 ? '反大王·无主' : '大王×2 亮无主';
+            else if (def.key === 'SJ') label = match && match.priority === 3 ? '反小王·无主' : '小王×2 亮无主';
+            else label = match && match.priority >= 2 ? '反' + def.symbol : '亮' + def.symbol;
+            bidButtons.push({
+                key: def.key,
+                symbol: def.symbol,
+                cls: def.cls,
+                enabled: enabled,
+                label: enabled ? label : '不可亮',
+                option: enabled
+                    ? { priority: match.priority, suit: match.suit, cards: match.cards, label: match.label }
+                    : null,
+            });
+        }
     }
 
     var bidText = game.bid.best
@@ -258,6 +308,8 @@ function buildView(room, opts) {
             plays: hPlays,
         });
     }
+    // 权限：玩家最多看上一墩（最近一墩）；观战者可看全部历史
+    var visibleHistory = spectator ? history : history.slice(-1);
 
     // 得分：只有闲家（非庄家方）得分；庄家及队友抓到的分不计分也不显示
     var bankerTeam = game.bankerSeat === null || game.bankerSeat === undefined ? null : E.teamOf(game.bankerSeat);
@@ -296,6 +348,9 @@ function buildView(room, opts) {
         selectedCount: selected.length,
         canBid: canBid,
         bidOptions: bidOptions,
+        bidButtons: bidButtons,
+        bidActed: !!(game.bid && game.bid.acted.indexOf(viewer) >= 0),
+        deadline: room.deadline || null,
         bidText: bidText,
         bidActedText: bidActedText,
         canBury: canBury,
@@ -305,8 +360,9 @@ function buildView(room, opts) {
         actHint: actHint,
         trick: trickInfo,
         result: result,
-        history: history,
-        historyCount: history.length,
+        history: visibleHistory,
+        historyCount: visibleHistory.length,
+        historyTotal: history.length,
         revealPanels: revealPanels,
         bankerTeam: bankerTeam,
         defenderTeam: defenderTeam,

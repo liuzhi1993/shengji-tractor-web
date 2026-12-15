@@ -31,21 +31,39 @@
         replay: null,
         replayTimer: null,
         cssFs: false,
+        // 发牌动画：按 0.5s/张逐张揭示；dealShown 为已显示张数
+        dealRound: -1,
+        dealShown: 0,
+        dealTimer: null,
+        dealDone: false,
+        now: Date.now(),
+        hideRotateHint: false,
     };
 
     /* ---------------- 舞台自适应 / 全屏 ---------------- */
 
     var lastFit = '';
     function fitStage() {
-        var w = window.innerWidth;
-        var h = window.innerHeight;
+        // 视口尺寸：优先 visualViewport（移动端地址栏伸缩时更准），再退回 innerWidth/innerHeight
+        var vv = window.visualViewport;
+        var w = vv && vv.width ? vv.width : window.innerWidth;
+        var h = vv && vv.height ? vv.height : window.innerHeight;
         var s = Math.min(w / 1920, h / 1080);
         var x = (w - 1920 * s) / 2;
         var y = (h - 1080 * s) / 2;
-        var key = w + 'x' + h;
+        var key = w + 'x' + h + ':' + (vv ? vv.offsetTop : 0);
         if (key === lastFit) return;
         lastFit = key;
         stage.style.transform = 'translate(' + x + 'px,' + y + 'px) scale(' + s + ')';
+        updateRotateHint(w, h);
+    }
+
+    // 手机竖屏时舞台会缩得很小，给出「旋转到横屏」引导（可关闭，不影响游戏）
+    function updateRotateHint(w, h) {
+        var hint = document.getElementById('rotate-hint');
+        if (!hint) return;
+        var portrait = h > w && w < 900 && !S.hideRotateHint;
+        hint.classList.toggle('show', !!portrait);
     }
     window.addEventListener('resize', fitStage);
     window.addEventListener('orientationchange', fitStage);
@@ -57,6 +75,19 @@
     }
     // 兜底：个别环境（如后台标签页、嵌入的 WebView）不派发 resize，定时校准一次
     setInterval(fitStage, 600);
+    // 倒计时数字：每 500ms 只更新相应的 DOM 文本，不整页重渲染
+    setInterval(function () {
+        S.now = Date.now();
+        var nodes = document.querySelectorAll('[data-countdown]');
+        if (!nodes.length) return;
+        for (var i = 0; i < nodes.length; i++) {
+            var el = nodes[i];
+            var at = Number(el.getAttribute('data-at'));
+            var left = Math.max(0, Math.ceil((at - S.now) / 1000));
+            var unit = el.getAttribute('data-unit') || '秒';
+            el.textContent = left + unit;
+        }
+    }, 500);
 
     // 全屏：优先浏览器原生全屏；被嵌入环境拦截时退回 CSS 沉浸全屏
     function fsActive() {
@@ -112,6 +143,14 @@
     ['fullscreenchange', 'webkitfullscreenchange', 'msfullscreenchange'].forEach(function (ev) {
         document.addEventListener(ev, onFsChange);
     });
+    var rotateClose = document.getElementById('rotate-hint-close');
+    if (rotateClose) {
+        rotateClose.addEventListener('click', function () {
+            S.hideRotateHint = true;
+            lastFit = '';
+            fitStage();
+        });
+    }
 
     /* ---------------- 小工具 ---------------- */
 
@@ -215,10 +254,13 @@
     }
 
     // 手牌外面包一层固定尺寸的 .hcard：选中上浮后点击原位置仍能命中并取消选中
-    function handCard(c, selectable) {
+    // dealIndex 为发牌动画的序号（0.5s/张），DOM 始终完整，仅用 CSS 做逐张揭示
+    function handCard(c, selectable, dealIndex) {
         var inner = cardInner(c, { interactive: selectable });
         var act = selectable ? ' data-act="card" data-id="' + esc(c.id) + '"' : '';
-        return '<div class="hcard' + (c.selected ? ' sel' : '') + '"' + act + '>' + inner + '</div>';
+        var cls = 'hcard' + (c.selected ? ' sel' : '') + (typeof dealIndex === 'number' ? ' deal-anim' : '');
+        var sty = typeof dealIndex === 'number' ? ' style="--deal-i:' + dealIndex + '"' : '';
+        return '<div class="' + cls + '"' + sty + act + '>' + inner + '</div>';
     }
     function smCard(c, extra) {
         return cardInner(c, { size: 'sm', extraCls: extra || '' });
@@ -421,6 +463,10 @@
             seat.count +
             '</span>' +
             (seat.isBanker ? '<span class="av-banker">庄</span>' : '') +
+            (seat.bidMark
+                ? '<span class="av-bid' + (seat.bidMark.red ? ' red' : '') + '" title="该玩家亮主">亮 <b>' +
+                  esc(seat.bidMark.text) + '</b></span>'
+                : '') +
             '</div>';
         var col =
             '<div class="seat-col">' + av + '<div class="seat-name">' + esc(seat.name) + '</div></div>';
@@ -495,6 +541,23 @@
                     : '') +
                 '</div>';
         }
+        var deadlineHtml = '';
+        if (!replay && vm.deadline && vm.deadline.at) {
+            var dsec = Math.max(0, Math.ceil((vm.deadline.at - S.now) / 1000));
+            var dtype = vm.deadline.type === 'bury' ? '庄家扣底' : '亮主 / 反主';
+            deadlineHtml =
+                '<div class="center-deadline' +
+                (dsec <= 5 ? ' urgent' : '') +
+                '">' +
+                dtype +
+                ' <b data-countdown data-at="' +
+                vm.deadline.at +
+                '">' +
+                dsec +
+                '秒</b>' +
+                (vm.deadline.type === 'bury' ? ' · 超时自动扣底' : ' · 超时自动结算') +
+                '</div>';
+        }
         var actions = actionsHtml ? '<div class="center-actions">' + actionsHtml + '</div>' : '';
         var hands = '';
         if (!replay && vm.spectator && vm.revealPanels && vm.revealPanels.length) {
@@ -517,6 +580,7 @@
             '<div class="center-hint">' +
             esc(hint) +
             '</div>' +
+            deadlineHtml +
             trick +
             actions +
             '</div>'
@@ -661,19 +725,44 @@
         return html;
     }
 
+    // 牌面上方的亮主按钮栏：大王/小王/♠/♥/♣/♦；能亮则彩色可点，否则灰色
+    function bidBarHtml(vm) {
+        if (vm.phase !== 'bidding' || vm.spectator) return '';
+        var btns = (vm.bidButtons || [])
+            .map(function (b) {
+                return (
+                    '<button class="bid-btn ' +
+                    b.cls +
+                    (b.enabled ? ' on' : '') +
+                    '"' +
+                    (b.enabled ? ' data-act="bidbtn" data-key="' + b.key + '"' : ' disabled') +
+                    ' title="' +
+                    esc(b.label) +
+                    '"><span class="bb-sym">' +
+                    esc(b.symbol) +
+                    '</span></button>'
+                );
+            })
+            .join('');
+        var tip = vm.bidActed
+            ? '你已表态，等待其他人'
+            : vm.canBid
+            ? '点彩色按钮亮主 / 反主，或选择不亮'
+            : '等待亮主';
+        return (
+            '<div class="bid-bar"><span class="bid-bar-label">亮主</span>' +
+            btns +
+            '<button class="bid-pass" data-act="pass"' +
+            (vm.bidActed ? ' disabled' : '') +
+            '>不亮</button><span class="bid-bar-tip">' +
+            esc(tip) +
+            '</span></div>'
+        );
+    }
+
     function actionButtons(vm) {
         var html = '';
-        if (vm.phase === 'bidding' && vm.canBid) {
-            vm.bidOptions.forEach(function (o, i) {
-                html +=
-                    '<button class="btn gold" data-act="bid" data-index="' +
-                    i +
-                    '">' +
-                    esc(o.label) +
-                    '</button>';
-            });
-            html += '<button class="btn" data-act="pass">不亮</button>';
-        }
+        // 亮主按钮已移到牌面上方的 .bid-bar，这里不再重复渲染
         if (vm.phase === 'bury' && vm.canBury) {
             html +=
                 '<button class="btn gold" data-act="bury">扣底 ' + vm.selectedCount + '/8</button>';
@@ -694,13 +783,19 @@
             // 33 张（庄家扣底前）也要完整显示在 1848px 内：按张数动态压缩重叠间距
             var step = n > 1 ? Math.min(66, Math.floor((1848 - 104) / (n - 1))) : 66;
             var ml = step - 104;
-            var cards = vm.myHand
-                .map(function (c) {
-                    return handCard(c, vm.canSelect);
+            // 发牌动画：进入新一局时逐张揭示（0.5s/张）。DOM 始终完整，仅用 CSS 延迟显示
+            var dealing = S.dealRound === (S.room && S.room.game ? S.room.game.round : -1) && !S.dealDone;
+            var visibleCards = vm.myHand
+                .map(function (c, i) {
+                    return handCard(c, vm.canSelect, dealing ? i : undefined);
                 })
                 .join('');
+            var dealMask = dealing
+                ? '<div class="deal-mask"><span class="deal-spinner"></span>发牌中…</div>'
+                : '';
             return (
                 '<div class="handzone">' +
+                bidBarHtml(vm) +
                 '<div class="hz-head">' +
                 '<div class="hz-info">手牌 ' +
                 vm.handCount +
@@ -720,7 +815,8 @@
                 '<div class="hand" style="--hand-ml:' +
                 ml +
                 'px">' +
-                cards +
+                visibleCards +
+                dealMask +
                 '</div>' +
                 '</div>'
             );
@@ -868,6 +964,7 @@
 
     function applyReplayStep(g, st) {
         if (st.type === 'bid') E.applyBid(g, st.seat, st.option || null);
+        else if (st.type === 'finishBid') E.finishBidding(g);
         else if (st.type === 'bury') E.applyBury(g, st.seat, st.ids);
         else if (st.type === 'play') E.applyPlay(g, st.seat, st.ids);
         else if (st.type === 'advance') E.advanceTrick(g);
@@ -1131,6 +1228,10 @@
         S.advanceKey = '';
         S.replay = null;
         stopReplayTimer();
+        stopDealAnim();
+        S.dealRound = -1;
+        S.dealShown = 0;
+        S.dealDone = false;
         clearAdvance();
         if (role === 'player' && token) lsSet('sj_tok_' + code, token);
         S.screen = 'room';
@@ -1207,6 +1308,7 @@
                 stopReplayTimer();
             }
         }
+        maybeStartDealAnim();
         render();
         scheduleAdvance();
     }
@@ -1215,6 +1317,7 @@
         S.pollGen += 1;
         clearAdvance();
         stopReplayTimer();
+        stopDealAnim();
         S.code = '';
         S.token = '';
         S.room = null;
@@ -1231,6 +1334,41 @@
             history.replaceState(null, '', location.pathname + (p.toString() ? '?' + p.toString() : ''));
         } catch (e) {}
         render();
+    }
+
+    /* ---------------- 发牌动画（0.5s / 张） ---------------- */
+
+    function stopDealAnim() {
+        if (S.dealTimer) {
+            clearInterval(S.dealTimer);
+            S.dealTimer = null;
+        }
+    }
+    function maybeStartDealAnim() {
+        var g = S.room && S.room.game;
+        if (!g || S.room.status !== 'playing' || g.phase !== 'bidding') {
+            stopDealAnim();
+            return;
+        }
+        // 新一局：局号变化才重新播放；已播过的局不重复
+        if (S.dealRound === g.round) return;
+        stopDealAnim();
+        S.dealRound = g.round;
+        S.dealShown = 0;
+        S.dealDone = false;
+        var total = S.role === 'spectator' ? 0 : (g.hands[S.seat] || []).length;
+        if (total <= 0) {
+            S.dealDone = true;
+            return;
+        }
+        // CSS 按 --deal-i * 0.5s 逐张揭示；这里只在全部发完后一次性去掉蒙层，
+        // 中途不重建 DOM，避免重置 CSS 动画。
+        S.dealTimer = setTimeout(function () {
+            S.dealTimer = null;
+            S.dealShown = total;
+            S.dealDone = true;
+            if (S.screen === 'room' && S.room === g && !S.replay) render();
+        }, total * 500 + 200);
     }
 
     /* ---------------- 收墩推进 ---------------- */
@@ -1394,6 +1532,23 @@
         });
     }
 
+    function onBidByKey(key) {
+        var btns = (S.vm && S.vm.bidButtons) || [];
+        var b = null;
+        for (var i = 0; i < btns.length; i++) {
+            if (btns[i].key === key) {
+                b = btns[i];
+                break;
+            }
+        }
+        if (!b || !b.enabled || !b.option) return toast('当前无法亮这门花色');
+        var o = b.option;
+        sendAction({
+            type: 'bid',
+            option: { priority: o.priority, suit: o.suit, cards: o.cards, label: o.label },
+        });
+    }
+
     function onPass() {
         sendAction({ type: 'bid', option: null });
     }
@@ -1514,6 +1669,7 @@
         if (act === 'ready') return onReady();
         if (act === 'card') return onCard(el.getAttribute('data-id'));
         if (act === 'bid') return onBid(Number(el.getAttribute('data-index')));
+        if (act === 'bidbtn') return onBidByKey(el.getAttribute('data-key'));
         if (act === 'pass') return onPass();
         if (act === 'bury') return onBury();
         if (act === 'play') return onPlay();
