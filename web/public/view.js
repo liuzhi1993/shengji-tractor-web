@@ -118,27 +118,30 @@ function buildView(room, opts) {
         });
     }
 
-    // 亮主选项
+    // 亮主选项：先「不亮」过的人仍可在反主窗口内反主；但不能自己反自己（只允许加强原花色）
     var bidOptions = [];
     var canBid = false;
-    if (game.phase === 'bidding' && !spectator && game.bid.acted.indexOf(viewer) < 0) {
-        canBid = true;
-        var bestPrio = game.bid.best ? game.bid.best.priority : 0;
-        bidOptions = E
-            .bidOptions(game.hands[viewer] || [], ctx)
+    var bestBid = game.bid && game.bid.best;
+    var bestPrio = bestBid ? bestBid.priority : 0;
+    var allBidOpts = [];
+    if (game.phase === 'bidding' && !spectator) {
+        allBidOpts = E.bidOptions(game.hands[viewer] || [], ctx);
+        bidOptions = allBidOpts
             .filter(function (o) {
-                return o.priority > bestPrio;
+                if (o.priority <= bestPrio) return false;
+                if (bestBid && bestBid.seat === viewer && o.suit !== bestBid.suit) return false;
+                return true;
             })
             .sort(function (a, b) {
                 return b.priority - a.priority;
             });
+        canBid = bidOptions.length > 0;
     }
 
     // 牌面上方的亮主按钮：大王 / 小王 / ♠ / ♥ / ♣ / ♦
-    // 只有玩家本人、亮主阶段、尚未表态时可选；「能亮」= 有对应牌且力度能压过当前亮主
+    // 「能亮」= 有对应牌、力度能压过当前亮主且不是自己换花色反自己
     var bidButtons = [];
-    if (game.phase === 'bidding' && !spectator && game.bid.acted.indexOf(viewer) < 0) {
-        var bestPrio = game.bid.best ? game.bid.best.priority : 0;
+    if (game.phase === 'bidding' && !spectator) {
         var defs = [
             { key: 'BJ', symbol: '大王', cls: 'jbig', priority: 4, suit: 'NT' },
             { key: 'SJ', symbol: '小王', cls: 'jsmall', priority: 3, suit: 'NT' },
@@ -147,7 +150,7 @@ function buildView(room, opts) {
             { key: 'C', symbol: '♣', cls: 'black', priority: 2, suit: 'C' },
             { key: 'D', symbol: '♦', cls: 'red', priority: 2, suit: 'D' },
         ];
-        var allOpts = E.bidOptions(game.hands[viewer] || [], ctx);
+        var allOpts = allBidOpts;
         for (var bi = 0; bi < defs.length; bi++) {
             var def = defs[bi];
             // 该按钮对应的最优选项（同花色取力度最高：对子 > 单张）
@@ -160,7 +163,10 @@ function buildView(room, opts) {
                 if (!keyOk) continue;
                 if (!match || o.priority > match.priority) match = o;
             }
-            var enabled = !!match && match.priority > bestPrio;
+            var enabled =
+                !!match &&
+                match.priority > bestPrio &&
+                !(bestBid && bestBid.seat === viewer && match.suit !== bestBid.suit);
             var label;
             if (def.key === 'BJ') label = match && match.priority === 4 ? '反大王·无主' : '大王×2 亮无主';
             else if (def.key === 'SJ') label = match && match.priority === 3 ? '反小王·无主' : '小王×2 亮无主';

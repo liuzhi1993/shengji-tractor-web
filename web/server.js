@@ -616,7 +616,7 @@ let tickStarted = false;
 function startDeadlineTick() {
     if (tickStarted) return;
     tickStarted = true;
-    setInterval(() => {
+    const timer = setInterval(() => {
         const now = Date.now();
         for (const room of rooms.values()) {
             if (room.deadline && room.status === 'playing' && now >= room.deadline.at) {
@@ -628,6 +628,7 @@ function startDeadlineTick() {
             }
         }
     }, 250);
+    if (timer.unref) timer.unref();
 }
 
 function createApp() {

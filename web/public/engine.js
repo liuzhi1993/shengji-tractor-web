@@ -90,17 +90,29 @@ function groupOf(c, ctx) {
 }
 
 // 主牌内部序号（越大越强），副牌直接用点数
+// 主牌花色内可排列的槽位数（2~A 去掉级牌）。级牌会把该点数从副牌序列里挖掉，
+// 所以 7♠-9♠ 在 8 为级牌时是相邻的，2-3 也是相邻的——必须统一用压缩后的槽位判断连对。
 function trumpSlotCount(ctx) {
     if (ctx.trumpSuit === 'NT') return 0;
     var n = 0;
-    for (var r = 3; r <= 14; r++) {
+    for (var r = 2; r <= 14; r++) {
         if (r !== ctx.levelRank) n++;
     }
     return n;
 }
 
+// 压缩槽位：越大越强；相邻槽位才构成连对。
+// 主牌：副级牌 < 主花色级牌 < 小王 < 大王（无主时：级牌 < 小王 < 大王）
 function slotOf(c, ctx) {
-    if (!isTrump(c, ctx)) return c.rank;
+    if (!isTrump(c, ctx)) {
+        var p = 0;
+        for (var pr = 2; pr <= 14; pr++) {
+            if (pr === ctx.levelRank) continue;
+            if (pr === c.rank) return p;
+            p++;
+        }
+        return p;
+    }
     var n = trumpSlotCount(ctx);
     if (isJoker(c)) {
         if (ctx.trumpSuit === 'NT') return c.rank === 17 ? 2 : 1;
@@ -111,7 +123,7 @@ function slotOf(c, ctx) {
         return c.suit === ctx.trumpSuit ? n + 1 : n;
     }
     var i = 0;
-    for (var r = 3; r <= 14; r++) {
+    for (var r = 2; r <= 14; r++) {
         if (r === ctx.levelRank) continue;
         if (r === c.rank) return i;
         i++;
@@ -210,6 +222,65 @@ function pairKey(c) {
     return c.suit + '-' + c.rank;
 }
 
+// 一组同门牌里的所有「对子」（两张完全相同的牌才算一对），按压缩槽位升序
+function pairSlotsOf(cards, ctx) {
+    var bucket = {};
+    for (var i = 0; i < cards.length; i++) {
+        var k = pairKey(cards[i]);
+        (bucket[k] = bucket[k] || { card: cards[i], n: 0 }).n++;
+    }
+    var out = [];
+    for (var key in bucket) {
+        if (bucket[key].n >= 2) {
+            out.push({ slot: slotOf(bucket[key].card, ctx), strength: strength(bucket[key].card, ctx) });
+        }
+    }
+    out.sort(function (a, b) {
+        return a.slot - b.slot;
+    });
+    return out;
+}
+
+// 把连续的对子槽位切成若干段；一段长度为 3 表示三连对
+function runsOfSlots(slots) {
+    var runs = [];
+    var cur = [];
+    for (var i = 0; i < slots.length; i++) {
+        if (cur.length && slots[i].slot - cur[cur.length - 1].slot === 1) cur.push(slots[i]);
+        else {
+            if (cur.length) runs.push(cur);
+            cur = [slots[i]];
+        }
+    }
+    if (cur.length) runs.push(cur);
+    return runs;
+}
+
+// 每个长度的连对段里能取出多少个 n 连对（长段可拆成多个短窗口）
+function runLengthCounts(runs) {
+    var counts = {};
+    for (var i = 0; i < runs.length; i++) {
+        var len = runs[i].length;
+        for (var n = 2; n <= len; n++) counts[n] = (counts[n] || 0) + (len - n + 1);
+    }
+    return counts;
+}
+
+// 一个牌型里最大的 unit 含几对：单张 0、对子 1、连对 n。用于抠底倍数与甩牌比较
+function largestUnitPairs(pattern) {
+    if (!pattern) return 0;
+    if (pattern.type === 'pair') return 1;
+    if (pattern.type === 'tractor') return pattern.pairCount || 0;
+    if (pattern.type === 'throw') {
+        var max = 0;
+        for (var i = 0; i < pattern.components.length; i++) {
+            max = Math.max(max, pattern.components[i].pairCount || 0);
+        }
+        return max;
+    }
+    return 0;
+}
+
 /**
  * 分析一手同花色组的牌。
  * 返回 { type, group, size, pairCount, strength, components }
@@ -249,10 +320,16 @@ function analyze(ids, ctx) {
     }
 
     if (cards.length === 1) {
-        return { type: 'single', group: group, size: 1, pairCount: 0, strength: topStrength, components: null };
+        return {
+            type: 'single', group: group, size: 1, pairCount: 0, strength: topStrength,
+            components: null, largestUnitPairs: 0, runCounts: {},
+        };
     }
     if (cards.length === 2 && pairs.length === 1) {
-        return { type: 'pair', group: group, size: 2, pairCount: 1, strength: topStrength, components: null };
+        return {
+            type: 'pair', group: group, size: 2, pairCount: 1, strength: topStrength,
+            components: null, largestUnitPairs: 1, runCounts: {},
+        };
     }
     // 拖拉机：全部成对且序号连续
     if (pairs.length === cards.length / 2 && pairs.length >= 2) {
@@ -271,6 +348,8 @@ function analyze(ids, ctx) {
                 pairCount: pairs.length,
                 strength: topStrength,
                 components: null,
+                largestUnitPairs: pairs.length,
+                runCounts: runLengthCounts([pairCards]),
             };
         }
     }
@@ -318,7 +397,15 @@ function analyze(ids, ctx) {
         pairCount: pairCount,
         strength: topStrength,
         components: components,
+        largestUnitPairs: largestUnitPairsFromComponents(components),
+        runCounts: runLengthCounts(comps),
     };
+}
+
+function largestUnitPairsFromComponents(components) {
+    var max = 0;
+    for (var i = 0; i < components.length; i++) max = Math.max(max, components[i].pairCount || 0);
+    return max;
 }
 
 // 一张牌能否管住另一张牌：主牌管副牌，同级主牌比牌力，副牌同花色比点数
@@ -425,6 +512,29 @@ function countPairsInGroup(hand, group, ctx) {
     return n;
 }
 
+// 跟牌结构目标（PDF 4.3）：在必须跟出的张数内，尽量跟出与领出相同的对数与连对段
+function followTargets(hand, trick, ctx, maxCards) {
+    var cards = [];
+    for (var i = 0; i < hand.length; i++) {
+        var c = parseCard(hand[i]);
+        if (groupOf(c, ctx) === trick.group) cards.push(c);
+    }
+    var pairs = pairSlotsOf(cards, ctx);
+    var handRuns = runLengthCounts(runsOfSlots(pairs));
+    var pairTarget = Math.min(trick.pairCount || 0, pairs.length, Math.floor((maxCards || 0) / 2));
+    var leadRuns = trick.runCounts;
+    if (!leadRuns && trick.plays && trick.plays.length && trick.plays[0].cards) {
+        var pat = analyze(trick.plays[0].cards, ctx);
+        leadRuns = pat && pat.runCounts;
+    }
+    var runTarget = {};
+    leadRuns = leadRuns || {};
+    for (var n in leadRuns) {
+        if (handRuns[n]) runTarget[n] = Math.min(leadRuns[n], handRuns[n]);
+    }
+    return { pairs: pairTarget, runs: runTarget };
+}
+
 /* ---------------- 出牌校验 ---------------- */
 
 /**
@@ -474,12 +584,21 @@ function validatePlay(hand, ids, trick, hands, seat, ctx) {
     if (same < required) {
         return { ok: false, message: '必须跟出 ' + required + ' 张' + (ledGroup === 'T' ? '主牌' : SUIT_TEXT[ledGroup]) };
     }
-    // 对子约束
+    // 结构约束：PDF 4.3，先跟对子，有连对必须跟连对，不能用散对代替
     if (trick.pairCount > 0) {
-        var needPairs = Math.min(trick.pairCount, countPairsInGroup(hand, ledGroup, ctx));
-        var gotPairs = countPairsInGroup(ids, ledGroup, ctx);
-        if (gotPairs < needPairs) {
-            return { ok: false, message: '手中有对子，必须跟出 ' + needPairs + ' 对' };
+        var target = followTargets(hand, trick, ctx, required);
+        var mineGroup = mine.filter(function (c) {
+            return groupOf(c, ctx) === ledGroup;
+        });
+        var mineSlots = pairSlotsOf(mineGroup, ctx);
+        if (mineSlots.length < target.pairs) {
+            return { ok: false, message: '手中有对子，必须跟出 ' + target.pairs + ' 对' };
+        }
+        var mineRuns = runLengthCounts(runsOfSlots(mineSlots));
+        for (var rn in target.runs) {
+            if ((mineRuns[rn] || 0) < target.runs[rn]) {
+                return { ok: false, message: '手中有连对，必须跟出 ' + rn + ' 连对' };
+            }
         }
     }
     return { ok: true };
@@ -558,49 +677,69 @@ function selectionFeasible(hand, selected, trick, ctx) {
 
 /* ---------------- 墩 ---------------- */
 
+// 甩牌/将吃的结构匹配（PDF 4.4）：张数相同、对数不少于领出、每个长度的连对段不少于领出
+function matchesThrowStructure(cards, trick, ctx) {
+    var needPairs = trick.pairCount || 0;
+    var slots = pairSlotsOf(cards, ctx);
+    if (slots.length < needPairs) return false;
+    var needRuns = trick.runCounts;
+    if (!needRuns && trick.plays && trick.plays.length && trick.plays[0].cards) {
+        var leadPat = analyze(trick.plays[0].cards, ctx);
+        needRuns = leadPat && leadPat.runCounts;
+    }
+    needRuns = needRuns || {};
+    var gotCounts = runLengthCounts(runsOfSlots(slots));
+    for (var n in needRuns) {
+        if ((gotCounts[n] || 0) < needRuns[n]) return false;
+    }
+    return true;
+}
+
 // 取一组同组牌里符合本墩牌型的最强牌力；不符合该牌型（如用两张单张跟对子）返回 0
 function bestPatternStrength(cards, trick, ctx) {
     if (!cards.length) return 0;
     var type =
         trick.type ||
         (trick.pairCount > 1 ? 'tractor' : trick.pairCount === 1 ? 'pair' : trick.size > 1 ? 'throw' : 'single');
-    var i;
-    if (type === 'single' || type === 'throw') {
-        var m = 0;
+    var i, m;
+    if (type === 'single') {
+        m = 0;
         for (i = 0; i < cards.length; i++) m = Math.max(m, strength(cards[i], ctx));
         return m;
     }
-    var bucket = {};
-    for (i = 0; i < cards.length; i++) {
-        var key = pairKey(cards[i]);
-        (bucket[key] = bucket[key] || []).push(cards[i]);
-    }
-    var pairCards = [];
-    for (var bk in bucket) {
-        if (bucket[bk].length >= 2) pairCards.push(bucket[bk][0]);
-    }
-    if (!pairCards.length) return 0;
-    pairCards.sort(function (a, b) {
-        return slotOf(a, ctx) - slotOf(b, ctx);
-    });
+    var slots = pairSlotsOf(cards, ctx);
+    if (!slots.length) return 0;
     if (type === 'pair') {
-        return strength(pairCards[pairCards.length - 1], ctx);
+        m = 0;
+        for (i = 0; i < slots.length; i++) m = Math.max(m, slots[i].strength);
+        return m;
     }
-    // 拖拉机：需要连续 need 个对子
-    var need = trick.pairCount || 2;
-    if (pairCards.length < need) return 0;
-    var best = 0;
-    for (var s = 0; s + need <= pairCards.length; s++) {
-        var ok = true;
-        for (var q = 1; q < need; q++) {
-            if (slotOf(pairCards[s + q], ctx) - slotOf(pairCards[s + q - 1], ctx) !== 1) {
-                ok = false;
-                break;
-            }
+    var runs = runsOfSlots(slots);
+    if (type === 'tractor') {
+        var need = trick.pairCount || 2;
+        m = 0;
+        for (i = 0; i < runs.length; i++) {
+            if (runs[i].length >= need) m = Math.max(m, runs[i][need - 1].strength);
         }
-        if (ok) best = Math.max(best, strength(pairCards[s + need - 1], ctx));
+        return m;
     }
-    return best;
+    // 甩牌：结构必须能盖住领出的组合；再按领出组合里最长的 unit 比大小
+    if (!matchesThrowStructure(cards, trick, ctx)) return 0;
+    var unit = trick.largestUnitPairs || 0;
+    if (!unit || unit === 1) {
+        m = 0;
+        if (!unit) {
+            for (i = 0; i < cards.length; i++) m = Math.max(m, strength(cards[i], ctx));
+        } else {
+            for (i = 0; i < slots.length; i++) m = Math.max(m, slots[i].strength);
+        }
+        return m;
+    }
+    m = 0;
+    for (i = 0; i < runs.length; i++) {
+        if (runs[i].length >= unit) m = Math.max(m, runs[i][unit - 1].strength);
+    }
+    return m;
 }
 
 // 一手牌相对本墩的牌力：主牌（将吃）> 领出花色；同档内按牌型（单/对/拖拉机）与点数比较
@@ -749,9 +888,14 @@ function bidOptions(hand, ctx) {
 
 function applyBid(game, seat, option) {
     if (game.phase !== 'bidding') return { ok: false, message: '现在不是亮主阶段' };
-    if (game.bid.acted.indexOf(seat) >= 0) return { ok: false, message: '你已表过态' };
+    var best = game.bid.best;
     if (option) {
-        if (game.bid.best && option.priority <= game.bid.best.priority) {
+        if (best && seat === best.seat) {
+            // PDF 3.5.5：不能自己反自己；只能把原先的花色由单张加强为对子
+            if (option.suit !== best.suit || option.priority <= best.priority) {
+                return { ok: false, message: '不能自己反自己，只能加强原花色' };
+            }
+        } else if (best && option.priority <= best.priority) {
             return { ok: false, message: '力度不够，无法反主' };
         }
         game.bid.best = {
@@ -763,7 +907,8 @@ function applyBid(game, seat, option) {
         game.trumpSuit = option.suit;
         pushLog(game, seatName(game, seat) + ' ' + option.label);
     }
-    game.bid.acted.push(seat);
+    // 先「不亮」的人后来仍可反主（PDF：发牌期间随时可亮/反），这里只记录是否表过态
+    if (game.bid.acted.indexOf(seat) < 0) game.bid.acted.push(seat);
     if (game.bid.acted.length >= 4) finishBidding(game);
     return { ok: true };
 }
@@ -828,6 +973,8 @@ function applyPlay(game, seat, ids) {
             size: pat.size,
             pairCount: pat.pairCount,
             type: pat.type,
+            largestUnitPairs: pat.largestUnitPairs || 0,
+            runCounts: pat.runCounts || {},
             throwPenalty: check.throwPenalty || 0,
             plays: [],
         };
@@ -876,6 +1023,7 @@ function resolveTrick(game) {
         lead: game.trick.leadSeat,
         winner: winner,
         points: pts,
+        largestUnitPairs: game.trick.largestUnitPairs || 0,
         penaltyCount: penaltyCount,
         penaltyPoints: penaltyPoints,
         plays: game.trick.plays.slice(),
@@ -896,13 +1044,13 @@ function advanceTrick(game) {
     return { ok: true };
 }
 
-// 抠底倍数：最后一墩由闲家赢走时，按该墩牌型翻倍
-// 单张×2、对子×4、拖拉机/甩牌每多一对再翻倍（2 连对×8、3 连对×16 …）
-function kittyMultiplier(cards, ctx) {
-    if (!cards || !cards.length) return 2;
-    var pat = analyze(cards, ctx);
-    var pairs = pat ? pat.pairCount || 0 : 0;
-    return 2 * Math.pow(2, pairs);
+// 抠底倍数（PDF 3.8）：按最后一墩领出牌型里「最大 unit」含几对，倍数 = 2^(n+1)
+// 单张×2、对子×4、两连对×8、三连对×16…；甩牌里两个散对仍只按单对×4（不是×8）
+function kittyMultiplier(cards, ctx, largestPairs) {
+    var pairs = typeof largestPairs === 'number'
+        ? largestPairs
+        : largestUnitPairs(analyze(cards || [], ctx));
+    return Math.pow(2, (pairs || 0) + 1);
 }
 
 function settle(game) {
@@ -920,13 +1068,10 @@ function settle(game) {
     var kittyBonus = 0;
     if (lastWinnerTeam === defenderTeam) {
         var lastTrick = game.history && game.history.length ? game.history[game.history.length - 1] : null;
-        var winCards = null;
-        if (lastTrick) {
-            for (var i = 0; i < lastTrick.plays.length; i++) {
-                if (lastTrick.plays[i].seat === game.lastTrickWinner) winCards = lastTrick.plays[i].cards;
-            }
-        }
-        kittyMult = kittyMultiplier(winCards, ctx);
+        var largestPairs = lastTrick && typeof lastTrick.largestUnitPairs === 'number'
+            ? lastTrick.largestUnitPairs
+            : null;
+        kittyMult = kittyMultiplier(null, ctx, largestPairs);
         kittyBonus = kittyPts * kittyMult;
     }
 
@@ -938,9 +1083,9 @@ function settle(game) {
         upTeam = bankerTeam;
         upCount = S === 0 ? 3 : S < 40 ? 2 : 1;
     } else {
-        // 闲家上台（换庄）：80~119 分只上台不升级，每多 40 分升 1 级（最高 3 级）
+        // 闲家上台（换庄）：80 分只上台不升级，每多 40 分升 1 级（不封顶；到 A 时仍不能跳过）
         upTeam = defenderTeam;
-        upCount = Math.min(3, Math.floor((S - 80) / 40));
+        upCount = Math.floor((S - 80) / 40);
     }
 
     var levelBefore = game.levels[upTeam];
@@ -998,9 +1143,11 @@ function nextRound(game) {
     }
     game.round += 1;
     if (r.upTeam !== r.bankerTeam) {
+        // PDF 3.6.1：闲家上台 → 庄家传给原庄家的右手下家（出牌顺序的下一位）
         game.bankerSeat = (r.bankerSeat + 1) % 4;
     } else {
-        game.bankerSeat = r.bankerSeat;
+        // PDF 3.6.1：庄家方守庄成功 → 庄家传给庄家的搭档，原庄家方继续做庄
+        game.bankerSeat = (r.bankerSeat + 2) % 4;
     }
     dealRound(game);
     return game;
@@ -1034,6 +1181,7 @@ var EngineAPI = {
     SUIT_NAME: SUIT_NAME,
     RANK_TEXT: RANK_TEXT,
     buildDeck: buildDeck,
+    cardId: cardId,
     parseCard: parseCard,
     cardText: cardText,
     isRed: isRed,
@@ -1045,6 +1193,11 @@ var EngineAPI = {
     slotOf: slotOf,
     sortHand: sortHand,
     analyze: analyze,
+    pairSlotsOf: pairSlotsOf,
+    runLengthCounts: runLengthCounts,
+    largestUnitPairs: largestUnitPairs,
+    followTargets: followTargets,
+    matchesThrowStructure: matchesThrowStructure,
     validatePlay: validatePlay,
     throwPenaltyCount: throwPenaltyCount,
     selectionFeasible: selectionFeasible,
