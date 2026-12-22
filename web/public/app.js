@@ -840,7 +840,7 @@
             var ml = step - 104;
             // 发牌动画：进入新一局时逐张揭示（0.5s/张）。用绝对时间算延迟，
             // 使每次重渲染都能接续当前进度，不会被机器人的频繁 bump 重置成从头播放。
-            var dealing = S.dealRound === (S.room && S.room.game ? S.room.game.round : -1) && !S.dealDone;
+            var dealing = !!vm.dealing;
             var dealElapsed = dealing ? Date.now() - S.dealStartAt : 0;
             var visibleCards = vm.myHand
                 .map(function (c, i) {
@@ -963,11 +963,13 @@
         var room = S.room;
         var isSpec = S.role === 'spectator';
         var rows = isSpec ? (S.globalView ? [0, 1, 2, 3] : S.revealed) : [];
+        var dealing = S.dealRound === (room && room.game ? room.game.round : -1) && !S.dealDone;
         var vm = V.buildView(room, {
             viewerSeat: S.seat >= 0 ? S.seat : 0,
             spectator: isSpec,
             selected: S.selected,
             revealed: rows,
+            dealing: dealing,
         });
         S.vm = vm;
         var meta = vm.scoreText;

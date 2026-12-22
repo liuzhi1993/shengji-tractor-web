@@ -114,7 +114,11 @@ function buildView(room, opts) {
 
     var myHand = [];
     if (!spectator) {
-        myHand = E.sortHand(game.hands[viewer] || [], ctx).map(function (id) {
+        // 发牌动画期间按原始发牌顺序（洗牌后轮流发，花色混杂）逐张揭示；
+        // 发完牌再整理成「主牌在左、花色分组、点数降序」的整齐手牌
+        var rawHand = game.hands[viewer] || [];
+        var orderedHand = opts.dealing ? rawHand.slice() : E.sortHand(rawHand, ctx);
+        myHand = orderedHand.map(function (id) {
             return cardView(id, ctx, {
                 selected: selected.indexOf(id) >= 0,
                 kitty: markKitty && !!kittySet[id],
@@ -369,6 +373,7 @@ function buildView(room, opts) {
         bottomSeat: byRel.bottom,
         myHand: myHand,
         handCount: myHand.length,
+        dealing: !!opts.dealing,
         selected: selected,
         selectedCount: selected.length,
         canBid: canBid,
