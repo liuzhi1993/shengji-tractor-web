@@ -31,13 +31,14 @@
         replay: null,
         replayTimer: null,
         cssFs: false,
-        // 发牌动画：按 0.5s/张逐张揭示；dealShown 为已显示张数
+        // 发牌动画：按 0.5s/张逐张揭示，用绝对时间驱动，DOM 重建也不重播
         dealRound: -1,
-        dealShown: 0,
+        dealStartAt: 0,
         dealTimer: null,
         dealDone: false,
         now: Date.now(),
         hideRotateHint: false,
+        lastThrowFailKey: '',
     };
 
     /* ---------------- 舞台自适应 / 全屏 ---------------- */
@@ -254,12 +255,14 @@
     }
 
     // 手牌外面包一层固定尺寸的 .hcard：选中上浮后点击原位置仍能命中并取消选中
-    // dealIndex 为发牌动画的序号（0.5s/张），DOM 始终完整，仅用 CSS 做逐张揭示
-    function handCard(c, selectable, dealIndex) {
+    // dealDelay 为发牌动画的绝对延迟（秒，可为负）：负值让浏览器直接跳到该帧，
+    // 因此任何 DOM 重建（机器人行动触发的重渲染）都不会让动画从头重播。
+    function handCard(c, selectable, dealDelay) {
         var inner = cardInner(c, { interactive: selectable });
         var act = selectable ? ' data-act="card" data-id="' + esc(c.id) + '"' : '';
-        var cls = 'hcard' + (c.selected ? ' sel' : '') + (typeof dealIndex === 'number' ? ' deal-anim' : '');
-        var sty = typeof dealIndex === 'number' ? ' style="--deal-i:' + dealIndex + '"' : '';
+        var anim = typeof dealDelay === 'number';
+        var cls = 'hcard' + (c.selected ? ' sel' : '') + (anim ? ' deal-anim' : '');
+        var sty = anim ? ' style="--deal-delay:' + dealDelay.toFixed(3) + 's"' : '';
         return '<div class="' + cls + '"' + sty + act + '>' + inner + '</div>';
     }
     function smCard(c, extra) {
@@ -290,7 +293,7 @@
             '<div class="rule">两副牌 108 张，每人 25 张，底牌 8 张</div>' +
             '<div class="rule">亮主：单张级牌 → 一对级牌 → 一对小王 → 一对大王</div>' +
             '<div class="rule">牌型：单张、对子、连对、甩牌；跟牌先跟花色、对子、连对（级牌从副牌中挖掉）</div>' +
-            '<div class="rule">甩牌：任何人都能甩；有人能管住则失败，按最多被管张数每张罚 10 分</div>' +
+            '<div class="rule">甩牌：任何人都能甩；被同花色同结构更大牌管住即失败，收回全部甩牌并强制改出最小的被管组件，每张罚 10 分</div>' +
             '<div class="rule">计分：5 = 5 分，10 / K = 10 分，闲家满 80 分上台（换庄）</div>' +
             '<div class="rule">守庄：闲家 0 分庄家升 3 级，1~35 分升 2 级，40~75 分升 1 级</div>' +
             '<div class="rule">上台：80 分不升级，每多 40 分升 1 级（过 A 不可跳过）</div>' +
@@ -345,31 +348,50 @@
             var teamCls = i % 2 === 0 ? 'a' : 'b';
             var teamName = i % 2 === 0 ? '甲队' : '乙队';
             var partner = ((i + 2) % 4) + 1;
+            var isBot = !!st.isBot;
+            var botTag = isBot ? '<span class="pc-bot-tag">AI</span>' : '';
+            var botOp = '';
+            if (!isSpec) {
+                if (isBot) {
+                    botOp =
+                        '<button class="pc-bot-btn" data-act="removebot" data-seat="' +
+                        i +
+                        '">移除机器人</button>';
+                } else if (!taken) {
+                    botOp =
+                        '<button class="pc-bot-btn add" data-act="addbot">＋加机器人</button>';
+                }
+            }
             cards +=
                 '<div class="pick-card team-' +
                 teamCls +
                 (taken ? ' taken' : '') +
                 (mine ? ' mine' : '') +
-                '" data-act="sit" data-seat="' +
-                i +
+                (isBot ? ' bot' : '') +
+                '"' +
+                (taken || isSpec ? '' : ' data-act="sit" data-seat="' + i + '"') +
                 '">' +
                 '<div class="pc-top"><span class="pc-seat">座位 ' +
                 (i + 1) +
                 '</span><span class="pc-team">' +
                 teamName +
+                botTag +
                 '</span></div>' +
                 (mine ? '<div class="pc-badge-me">我</div>' : '') +
                 (taken
-                    ? '<div class="pc-avatar">' +
+                    ? '<div class="pc-avatar' +
+                      (isBot ? ' bot' : '') +
+                      '">' +
                       esc(String(st.name || '玩').slice(0, 1)) +
                       '</div><div class="pc-name">' +
                       esc(st.name) +
                       '</div><div class="pc-state' +
                       (st.ready ? ' ready' : '') +
                       '">' +
-                      (st.ready ? '已准备' : '未准备') +
+                      (isBot ? '自动托管' : st.ready ? '已准备' : '未准备') +
                       '</div>'
                     : '<div class="pc-avatar empty">空位</div><div class="pc-name" style="color:#5d7367;font-size:28px">点击入座</div>') +
+                botOp +
                 '<div class="pc-partner">对家：座位 ' +
                 partner +
                 '（' +
@@ -417,7 +439,7 @@
             '</button>' +
             '</div>' +
             '</div>' +
-            '<div class="lobby-sub">点空位坐下决定队友（甲队：座位 1·3 ／ 乙队：座位 2·4）· 4 人入座并全部准备后自动发牌</div>' +
+            '<div class="lobby-sub">点空位坐下决定队友（甲队：座位 1·3 ／ 乙队：座位 2·4）· 人不够可点空位「＋加机器人」补位 · 4 个座位就位后自动发牌</div>' +
             '<div class="seats-pick">' +
             cards +
             '</div>' +
@@ -454,9 +476,11 @@
             '<div class="avatar' +
             (seat.isTurn ? ' turn' : '') +
             (seat.isRevealed ? ' rev' : '') +
+            (seat.isBot ? ' bot' : '') +
             '"' +
             (replay ? '' : ' data-act="avatar" data-seat="' + seat.seat + '"') +
             '>' +
+            (seat.isBot ? '<span class="av-bot">AI</span>' : '') +
             '<span class="av-name">' +
             esc(seat.shortName) +
             '</span>' +
@@ -465,8 +489,15 @@
             '</span>' +
             (seat.isBanker ? '<span class="av-banker">庄</span>' : '') +
             (seat.bidMark
-                ? '<span class="av-bid' + (seat.bidMark.red ? ' red' : '') + '" title="该玩家亮主">亮 <b>' +
-                  esc(seat.bidMark.text) + '</b></span>'
+                ? '<span class="av-bid-cards' + (seat.bidMark.red ? ' red' : '') + '" title="该玩家亮主">' +
+                  (seat.bidMark.cards && seat.bidMark.cards.length
+                      ? seat.bidMark.cards
+                            .map(function (c) {
+                                return xsCard(c);
+                            })
+                            .join('')
+                      : '<b>' + esc(seat.bidMark.text) + '</b>') +
+                  '</span>'
                 : '') +
             '</div>';
         var col =
@@ -559,6 +590,26 @@
                 (vm.deadline.type === 'bury' ? ' · 超时自动扣底' : ' · 超时自动结算') +
                 '</div>';
         }
+        var throwFailHtml = '';
+        if (!replay && vm.trick && vm.trick.throwFail && !vm.trick.done) {
+            var tf = vm.trick.throwFail;
+            throwFailHtml =
+                '<div class="center-throwfail">' +
+                '<div class="tf-title">甩牌失败！' +
+                esc(tf.seatName) +
+                ' 收回 ' +
+                tf.thrownCount +
+                ' 张</div>' +
+                '<div class="tf-forced">强制出 ' +
+                tf.forcedCards.map(xsCard).join('') +
+                '</div>' +
+                '<div class="tf-pen">罚扣 ' +
+                tf.penaltyPoints +
+                ' 分（被管 ' +
+                tf.penaltyCount +
+                ' 张）</div>' +
+                '</div>';
+        }
         var actions = actionsHtml ? '<div class="center-actions">' + actionsHtml + '</div>' : '';
         var hands = '';
         if (!replay && vm.spectator && vm.revealPanels && vm.revealPanels.length) {
@@ -582,6 +633,7 @@
             esc(hint) +
             '</div>' +
             deadlineHtml +
+            throwFailHtml +
             trick +
             actions +
             '</div>'
@@ -786,11 +838,15 @@
             // 33 张（庄家扣底前）也要完整显示在 1848px 内：按张数动态压缩重叠间距
             var step = n > 1 ? Math.min(66, Math.floor((1848 - 104) / (n - 1))) : 66;
             var ml = step - 104;
-            // 发牌动画：进入新一局时逐张揭示（0.5s/张）。DOM 始终完整，仅用 CSS 延迟显示
+            // 发牌动画：进入新一局时逐张揭示（0.5s/张）。用绝对时间算延迟，
+            // 使每次重渲染都能接续当前进度，不会被机器人的频繁 bump 重置成从头播放。
             var dealing = S.dealRound === (S.room && S.room.game ? S.room.game.round : -1) && !S.dealDone;
+            var dealElapsed = dealing ? Date.now() - S.dealStartAt : 0;
             var visibleCards = vm.myHand
                 .map(function (c, i) {
-                    return handCard(c, vm.canSelect, dealing ? i : undefined);
+                    // 第 i 张应在 i*500ms 开始；负值表示动画已进行到该帧，浏览器直接跳过
+                    var delay = dealing ? (i * 500 - dealElapsed) / 1000 : undefined;
+                    return handCard(c, vm.canSelect, delay);
                 })
                 .join('');
             var dealMask = dealing
@@ -1233,7 +1289,7 @@
         stopReplayTimer();
         stopDealAnim();
         S.dealRound = -1;
-        S.dealShown = 0;
+        S.dealStartAt = 0;
         S.dealDone = false;
         clearAdvance();
         if (role === 'player' && token) lsSet('sj_tok_' + code, token);
@@ -1312,8 +1368,35 @@
             }
         }
         maybeStartDealAnim();
+        notifyThrowFail();
         render();
         scheduleAdvance();
+    }
+
+    function notifyThrowFail() {
+        var g = S.room && S.room.game;
+        var tf = g && g.trick && g.trick.throwFail;
+        if (!tf) {
+            S.lastThrowFailKey = '';
+            return;
+        }
+        var key = g.round + ':' + g.history.length + ':' + tf.seat + ':' + (tf.thrownIds || []).length;
+        if (key === S.lastThrowFailKey) return;
+        S.lastThrowFailKey = key;
+        var names = (S.room.seats || []).map(function (s, i) {
+            return (s && s.name) || '玩家' + (i + 1);
+        });
+        toast(
+            '甩牌失败！' +
+                (names[tf.seat] || '') +
+                ' 收回 ' +
+                (tf.thrownIds || []).length +
+                ' 张，强制出 ' +
+                (tf.forcedIds || []).length +
+                ' 张，罚扣 ' +
+                (tf.penaltyPoints || 0) +
+                ' 分'
+        );
     }
 
     function leaveRoom() {
@@ -1349,29 +1432,30 @@
     }
     function maybeStartDealAnim() {
         var g = S.room && S.room.game;
-        if (!g || S.room.status !== 'playing' || g.phase !== 'bidding') {
+        if (!g || S.room.status !== 'playing') {
             stopDealAnim();
             return;
         }
-        // 新一局：局号变化才重新播放；已播过的局不重复
+        // 新一局：局号变化才重新播放；已播过的局不重复。
+        // 注意：这里不再因 phase 离开 bidding 而停止——机器人会在发牌阶段快速行动，
+        // 动画应继续按绝对时间播完，而不是被重渲染反复重置。
         if (S.dealRound === g.round) return;
         stopDealAnim();
         S.dealRound = g.round;
-        S.dealShown = 0;
+        S.dealStartAt = Date.now();
         S.dealDone = false;
         var total = S.role === 'spectator' ? 0 : (g.hands[S.seat] || []).length;
         if (total <= 0) {
             S.dealDone = true;
             return;
         }
-        // CSS 按 --deal-i * 0.5s 逐张揭示；这里只在全部发完后一次性去掉蒙层，
-        // 中途不重建 DOM，避免重置 CSS 动画。
+        // 只用一个定时器在全部发完后去掉蒙层；中途的 DOM 重建由绝对时间 delay 接续进度。
+        var dealGame = g;
         S.dealTimer = setTimeout(function () {
             S.dealTimer = null;
-            S.dealShown = total;
             S.dealDone = true;
-            if (S.screen === 'room' && S.room === g && !S.replay) render();
-        }, total * 500 + 200);
+            if (S.screen === 'room' && S.room && S.room.game === dealGame && !S.replay) render();
+        }, total * 500 + 400);
     }
 
     /* ---------------- 收墩推进 ---------------- */
@@ -1487,6 +1571,16 @@
         var st = S.room.seats[S.seat];
         var cur = !!(st && st.ready);
         sendAction({ type: 'ready', value: !cur });
+    }
+
+    function onAddBot() {
+        if (S.role !== 'player' || !S.room || S.room.status !== 'waiting') return;
+        sendAction({ type: 'addBot' });
+    }
+
+    function onRemoveBot(seat) {
+        if (S.role !== 'player' || !S.room || S.room.status !== 'waiting') return;
+        sendAction({ type: 'removeBot', seat: seat });
     }
 
     function canSelectNow() {
@@ -1670,6 +1764,8 @@
         if (act === 'spectate') return onSpectate();
         if (act === 'sit') return onSit(Number(el.getAttribute('data-seat')));
         if (act === 'ready') return onReady();
+        if (act === 'addbot') return onAddBot();
+        if (act === 'removebot') return onRemoveBot(Number(el.getAttribute('data-seat')));
         if (act === 'card') return onCard(el.getAttribute('data-id'));
         if (act === 'bid') return onBid(Number(el.getAttribute('data-index')));
         if (act === 'bidbtn') return onBidByKey(el.getAttribute('data-key'));

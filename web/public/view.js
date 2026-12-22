@@ -77,6 +77,7 @@ function buildView(room, opts) {
             shortName: (names[s] || '玩家').slice(0, 1),
             joined: !!(room.seats && room.seats[s] && room.seats[s].uid),
             ready: !!(room.seats && room.seats[s] && room.seats[s].ready),
+            isBot: !!(room.seats && room.seats[s] && room.seats[s].isBot),
             rel: relOf(s, viewer),
             count: hand.length,
             isTurn: game.phase === 'play' && game.turn === s && !(trick && trick.done),
@@ -91,6 +92,9 @@ function buildView(room, opts) {
                 ? {
                       text: game.bid.best.suit === 'NT' ? '无' : E.SUIT_TEXT[game.bid.best.suit],
                       red: game.bid.best.suit === 'H' || game.bid.best.suit === 'D',
+                      cards: (game.bid.best.cards || []).map(function (id) {
+                          return cardView(id, ctx);
+                      }),
                   }
                 : null,
         });
@@ -246,7 +250,21 @@ function buildView(room, opts) {
         };
     }
 
-    var trickInfo = {        active: !!trick,
+    var throwFail = null;
+    if (trick && trick.throwFail) {
+        var tf = trick.throwFail;
+        throwFail = {
+            seat: tf.seat,
+            seatName: names[tf.seat] || '',
+            thrownCount: (tf.thrownIds || []).length,
+            forcedCards: (tf.forcedIds || []).map(function (id) { return cardView(id, ctx); }),
+            penaltyCount: tf.penaltyCount || 0,
+            penaltyPoints: tf.penaltyPoints || 0,
+        };
+    }
+
+    var trickInfo = {
+        active: !!trick,
         done: !!(trick && trick.done),
         winnerName: trick && trick.done ? names[trick.winner] : '',
         winnerSeat: trick && trick.done ? trick.winner : -1,
@@ -255,6 +273,7 @@ function buildView(room, opts) {
         penaltyPoints: trick && trick.done ? trick.penaltyPoints || 0 : 0,
         size: trick ? trick.size : 0,
         groupText: trick ? (trick.group === 'T' ? '主牌' : E.SUIT_TEXT[trick.group]) : '',
+        throwFail: throwFail,
     };
 
     var canPlay = game.phase === 'play' && !spectator && game.turn === viewer && !(trick && trick.done);

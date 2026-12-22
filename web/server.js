@@ -18,6 +18,8 @@ const http = require('http');
 const fs = require('fs');
 const path = require('path');
 const E = require('./public/engine.js');
+const Bot = require('./bot.js');
+const AI = require('./ai.js');
 
 const PORT = Number(process.env.PORT) || 3000;
 const PUBLIC_DIR = path.join(__dirname, 'public');
@@ -32,6 +34,8 @@ const MAX_MEMBERS = 4;
 const BID_FIRST_MS = 15000;
 const BID_REVERSE_MS = 10000;
 const BURY_MS = 20000;
+// 机器人按座位使用固定方位名（东/南/西/北），避免"机器人1/2/3"这种编号
+const BOT_NAMES = ['东方', '南方', '西方', '北方'];
 
 const rooms = new Map();
 
@@ -70,6 +74,7 @@ function seatViews(room) {
             name: m ? m.name : '',
             uid: m ? 'u' + i : '',
             ready: !!(m && m.ready),
+            isBot: !!(m && m.isBot),
         });
     }
     return arr;
@@ -152,6 +157,7 @@ function loadRooms() {
             if (now - (r.updatedAt || 0) > ROOM_TTL) return;
             r.waiters = new Set();
             if (!r.log || !Array.isArray(r.log.rounds)) r.log = { rounds: [] };
+            resetBotState(r);
             // 恢复的房间若正处于亮主/埋底阶段但没有倒计时，补一个，避免卡死
             if (r.status === 'playing' && r.game) {
                 if (r.game.phase === 'bidding' && !r.deadline) armBid(r, BID_FIRST_MS);
@@ -268,6 +274,7 @@ function startGame(room) {
     E.dealRound(room.game);
     room.status = 'playing';
     room.log = { rounds: [{ round: room.game.round, deal: clone(room.game), steps: [] }] };
+    resetBotState(room);
     armBid(room, BID_FIRST_MS);
 }
 
@@ -290,9 +297,40 @@ function handleLobbyAction(room, member, action) {
     if (type === 'ready') {
         if (member.seat < 0) return { ok: false, message: '先选一个座位' };
         member.ready = !!action.value;
-        const allReady =
-            room.members.length === MAX_MEMBERS && room.members.every((m) => m.seat >= 0 && m.ready);
-        if (allReady) startGame(room);
+        maybeStartWhenReady(room);
+        return { ok: true };
+    }
+
+    // 手动添加一个机器人到空座位（房主或任意玩家均可添加）
+    if (type === 'addBot') {
+        const taken = room.members.filter((m) => m.seat >= 0).map((m) => m.seat);
+        // 从后往前占空位，给真人留出前面的座位（尤其 0 号"我"位）
+        let seat = -1;
+        for (let s = MAX_MEMBERS - 1; s >= 0; s--) {
+            if (taken.indexOf(s) < 0) {
+                seat = s;
+                break;
+            }
+        }
+        if (seat < 0) return { ok: false, message: '没有空座位了' };
+        // 按座位分配固定方位名，移除再添加不会重名
+        room.members.push({
+            token: randomToken(),
+            name: BOT_NAMES[seat],
+            seat: seat,
+            ready: true,
+            isBot: true,
+        });
+        maybeStartWhenReady(room);
+        return { ok: true };
+    }
+
+    // 移除一个机器人（只在大厅、且该座位确为机器人时）
+    if (type === 'removeBot') {
+        const seat = Number(action.seat);
+        const bot = room.members.find((m) => m.isBot && m.seat === seat);
+        if (!bot) return { ok: false, message: '这个座位不是机器人' };
+        room.members = room.members.filter((m) => m !== bot);
         return { ok: true };
     }
 
@@ -303,6 +341,16 @@ function handleLobbyAction(room, member, action) {
     }
 
     return { ok: false, message: '牌局还没开始，先选座准备' };
+}
+
+// 4 个座位都被占满（真人或机器人）且全部准备时自动开局
+function maybeStartWhenReady(room) {
+    if (room.members.length !== MAX_MEMBERS) return;
+    const occupied = room.members.filter((m) => m.seat >= 0);
+    if (occupied.length !== MAX_MEMBERS) return;
+    if (!room.members.every((m) => m.seat >= 0 && m.ready)) return;
+    startGame(room);
+    scheduleBotTurn(room);
 }
 
 function handleGameAction(room, member, action) {
@@ -354,8 +402,11 @@ function handleGameAction(room, member, action) {
         const trickNo = g.history.length + 1;
         const res = E.applyPlay(g, seat, ids);
         if (!res.ok) return res;
-        curRound().steps.push({ type: 'play', seat, ids, trick: trickNo });
-        return { ok: true };
+        // 甩牌失败时引擎会收回全部甩牌、强制改出最小被管组件，日志记录实际打出的牌
+        const step = { type: 'play', seat, ids: res.playedIds || ids, trick: trickNo };
+        if (res.throwFail) step.throwFail = res.throwFail;
+        curRound().steps.push(step);
+        return { ok: true, throwFail: res.throwFail || null };
     }
 
     if (type === 'advance') {
@@ -374,6 +425,7 @@ function handleGameAction(room, member, action) {
         if (g.result.gameOver) return { ok: false, message: '整局已结束' };
         E.nextRound(g);
         room.log.rounds.push({ round: g.round, deal: clone(g), steps: [] });
+        resetBotState(room);
         if (g.phase === 'bidding') armBid(room, BID_FIRST_MS);
         else clearDeadline(room);
         return { ok: true };
@@ -394,6 +446,144 @@ function handleGameAction(room, member, action) {
     return { ok: false, message: '未知操作' };
 }
 
+/* ---------------- 机器人自动行动 ---------------- */
+// 机器人走与玩家完全相同的引擎动作，只是决策由本地 AI 给出。
+// 通过 250ms 的 tick 轮询驱动，带 BOT_THINK_MS 思考延时，重启后可恢复。
+
+const BOT_THINK_MS = 550;
+
+function botMemberAt(room, seat) {
+    return room.members.find((m) => m.isBot && m.seat === seat);
+}
+
+function roomHasBot(room) {
+    return room.members.some((m) => m.isBot);
+}
+
+function resetBotState(room) {
+    room.botBidDone = {};
+    room.botActionAt = 0;
+}
+
+// 返回当前应当执行的机器人动作，没有则 null
+function nextBotAction(room) {
+    if (room.status !== 'playing') return null;
+    const g = room.game;
+    if (!g) return null;
+
+    if (g.phase === 'bidding') {
+        if (!room.botBidDone) room.botBidDone = {};
+        for (let s = 0; s < 4; s++) {
+            if (botMemberAt(room, s) && !room.botBidDone[s]) return { seat: s, type: 'bid' };
+        }
+        return null;
+    }
+
+    if (g.phase === 'bury') {
+        if (g.bankerSeat != null && botMemberAt(room, g.bankerSeat)) {
+            return { seat: g.bankerSeat, type: 'bury' };
+        }
+        return null;
+    }
+
+    if (g.phase === 'play') {
+        if (g.trick && g.trick.done) {
+            if (botMemberAt(room, g.trick.winner)) {
+                return { seat: g.trick.winner, type: 'advance' };
+            }
+            return null;
+        }
+        if (botMemberAt(room, g.turn)) return { seat: g.turn, type: 'play' };
+        return null;
+    }
+
+    return null;
+}
+
+// 执行一步机器人动作（复用引擎与日志，行为与玩家一致）
+// LLM 增强层（若配置了 RIVO_API_KEY）只从合法候选里挑选，失败自动回退本地 AI。
+async function runBotAction(room, act) {
+    const g = room.game;
+    const seat = act.seat;
+    const mem = botMemberAt(room, seat);
+    if (!mem) return;
+    const curRound = () => room.log.rounds[room.log.rounds.length - 1];
+
+    if (act.type === 'bid') {
+        const ctx = { trumpSuit: g.trumpSuit, levelRank: g.levelRank };
+        const localOpt = Bot.chooseBid(g, seat);
+        const opt = await AI.chooseBid(g, seat, localOpt);
+        const wasBidding = g.phase === 'bidding';
+        const res = E.applyBid(g, seat, opt);
+        if (!res.ok) return;
+        if (!room.botBidDone) room.botBidDone = {};
+        room.botBidDone[seat] = true;
+        curRound().steps.push({
+            type: 'bid',
+            seat,
+            option: opt ? { priority: opt.priority, suit: opt.suit, cards: opt.cards, label: opt.label } : null,
+            trick: 0,
+        });
+        if (wasBidding && g.phase === 'bury') armBury(room, BURY_MS);
+        else if (opt && g.phase === 'bidding') armBid(room, BID_REVERSE_MS);
+    } else if (act.type === 'bury') {
+        const localIds = Bot.chooseBury(g, seat);
+        const ids = await AI.chooseBury(g, seat, localIds);
+        const res = E.applyBury(g, seat, ids);
+        if (!res.ok) return;
+        curRound().steps.push({ type: 'bury', seat, ids, trick: 0 });
+        clearDeadline(room);
+    } else if (act.type === 'play') {
+        const localIds = Bot.choosePlay(g, seat);
+        const ids = await AI.choosePlay(g, seat, localIds);
+        if (!ids) return;
+        const trickNo = g.history.length + 1;
+        const res = E.applyPlay(g, seat, ids);
+        if (!res.ok) return;
+        const step = { type: 'play', seat, ids: res.playedIds || ids, trick: trickNo };
+        if (res.throwFail) step.throwFail = res.throwFail;
+        curRound().steps.push(step);
+    } else if (act.type === 'advance') {
+        const winner = g.trick.winner;
+        const points = g.trick.points;
+        const trickNo = g.history.length;
+        const res = E.advanceTrick(g);
+        if (!res.ok) return;
+        curRound().steps.push({ type: 'advance', seat, winner, points, trick: trickNo });
+    }
+
+    if (g.phase === 'result' || g.phase === 'gameover') saveLogFile(room);
+}
+
+// 由 tick 调用：安排并执行机器人的下一步（带思考延时）
+function scheduleBotTurn(room) {
+    if (!roomHasBot(room) || room.status !== 'playing') return;
+    if (room.botBusy || room.botActionAt) return; // 已在思考/执行/等待 LLM
+    const act = nextBotAction(room);
+    if (!act) return;
+    room.botActionAt = Date.now() + BOT_THINK_MS;
+    const timer = setTimeout(async () => {
+        if (room.botBusy) return;
+        room.botBusy = true;
+        room.botActionAt = 0;
+        try {
+            if (room.status !== 'playing') return;
+            const cur = nextBotAction(room); // 重新取，避免期间状态变化导致动作失效
+            if (!cur) return;
+            try {
+                await runBotAction(room, cur);
+            } catch (e) {
+                // 机器人出错不应卡死牌局：清掉该步状态，让 tick 重试或交给倒计时
+                if (cur.type === 'bid' && room.botBidDone) room.botBidDone[cur.seat] = true;
+            }
+        } finally {
+            room.botBusy = false;
+            bump(room);
+        }
+    }, BOT_THINK_MS);
+    if (timer.unref) timer.unref();
+}
+
 // 按视角裁剪：玩家只看到自己的手牌（别人手牌长度保留、内容置空），观战者看全部
 // 日志：观战者随时可看；玩家要等本局结束（result/gameover）才下发，避免提前泄露底牌
 function viewOf(room, role, seat) {
@@ -409,6 +599,9 @@ function viewOf(room, role, seat) {
             g.bankerSeat === seat &&
             (g.phase === 'bury' || g.phase === 'play' || g.phase === 'result' || g.phase === 'gameover');
         if (!bankerCanSee) g.kitty = (g.kitty || []).map(() => null);
+        // 甩牌失败时收回的牌回到甩牌者手牌：除本人外不泄露具体牌 id（只保留长度供提示）
+        const tf = g.trick && g.trick.throwFail;
+        if (tf && tf.seat !== seat) tf.thrownIds = (tf.thrownIds || []).map(() => null);
     }
     const out = {
         code: room.code,
@@ -416,7 +609,7 @@ function viewOf(room, role, seat) {
         version: room.version,
         status: room.status,
         seats: seatViews(room),
-        members: room.members.map((m) => ({ name: m.name, seat: m.seat, ready: !!m.ready })),
+        members: room.members.map((m) => ({ name: m.name, seat: m.seat, ready: !!m.ready, isBot: !!m.isBot })),
         game: g,
         deadline: room.deadline
             ? { type: room.deadline.type, at: room.deadline.at, serverNow: Date.now() }
@@ -606,7 +799,8 @@ function serveStatic(req, res, url) {
         const ext = path.extname(file).toLowerCase();
         res.writeHead(200, {
             'Content-Type': MIME[ext] || 'application/octet-stream',
-            'Cache-Control': ext === '.html' ? 'no-cache' : 'public, max-age=300',
+            // 代码/样式每次都校验，避免发布新版本后用户仍拿到浏览器缓存的旧文件
+            'Cache-Control': 'no-cache',
         });
         res.end(buf);
     });
@@ -619,11 +813,20 @@ function startDeadlineTick() {
     const timer = setInterval(() => {
         const now = Date.now();
         for (const room of rooms.values()) {
-            if (room.deadline && room.status === 'playing' && now >= room.deadline.at) {
+            if (room.status !== 'playing') continue;
+            if (room.deadline && now >= room.deadline.at) {
                 try {
                     fireDeadline(room);
                 } catch (e) {
                     clearDeadline(room);
+                }
+            }
+            // 机器人行动：在阶段无倒计时约束时也可推进（如轮到机器人出牌）
+            if (roomHasBot(room)) {
+                try {
+                    scheduleBotTurn(room);
+                } catch (e) {
+                    room.botActionAt = 0;
                 }
             }
         }

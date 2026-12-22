@@ -579,6 +579,58 @@ body.css-fs #stage {
     background: rgba(110, 231, 168, 0.14);
 }
 
+/* 机器人座位标记与操作 */
+.pick-card.bot {
+    border-color: rgba(120, 170, 255, 0.45);
+    background: rgba(80, 130, 220, 0.09);
+}
+.pick-card.bot:hover {
+    transform: none;
+}
+.pc-bot-tag {
+    margin-left: 10px;
+    font-size: 18px;
+    font-weight: 800;
+    letter-spacing: 1px;
+    color: #9dc4ff;
+    background: rgba(120, 170, 255, 0.2);
+    border: 1px solid rgba(120, 170, 255, 0.5);
+    border-radius: 8px;
+    padding: 2px 8px;
+    vertical-align: middle;
+}
+.pc-avatar.bot {
+    background: radial-gradient(circle at 30% 25%, #35558c, #1d2f52);
+    border-color: rgba(120, 170, 255, 0.4);
+}
+.pc-bot-btn {
+    position: absolute;
+    bottom: 74px;
+    left: 50%;
+    transform: translateX(-50%);
+    white-space: nowrap;
+    font-size: 20px;
+    font-weight: 700;
+    color: #cfe0ff;
+    background: rgba(120, 170, 255, 0.16);
+    border: 1px solid rgba(120, 170, 255, 0.45);
+    border-radius: 14px;
+    padding: 8px 18px;
+    cursor: pointer;
+    z-index: 3;
+}
+.pc-bot-btn:hover {
+    background: rgba(120, 170, 255, 0.3);
+}
+.pc-bot-btn.add {
+    color: #9fe8c0;
+    background: rgba(110, 231, 168, 0.12);
+    border-color: rgba(110, 231, 168, 0.4);
+}
+.pc-bot-btn.add:hover {
+    background: rgba(110, 231, 168, 0.26);
+}
+
 .pc-partner {
     position: absolute;
     bottom: 26px;
@@ -882,6 +934,37 @@ body.css-fs #stage {
     color: #f0a44a;
 }
 
+/* 甩牌失败：收回并强制改出 */
+.center-throwfail {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 8px;
+    padding: 12px 28px;
+    border-radius: 16px;
+    background: rgba(240, 92, 92, 0.16);
+    border: 1px solid rgba(240, 92, 92, 0.6);
+    box-shadow: 0 0 24px rgba(240, 92, 92, 0.22);
+}
+.center-throwfail .tf-title {
+    font-size: 26px;
+    font-weight: 700;
+    color: #ff8a7a;
+    letter-spacing: 2px;
+}
+.center-throwfail .tf-forced {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    font-size: 20px;
+    color: #e6d7ab;
+}
+.center-throwfail .tf-pen {
+    font-size: 19px;
+    font-weight: 600;
+    color: #f0a44a;
+}
+
 .center-actions {
     display: flex;
     align-items: center;
@@ -945,6 +1028,52 @@ body.css-fs #stage {
     border-color: #ff8a8a;
     color: #ffd9d9;
     background: #3a1618;
+}
+/* 头像前亮出的主牌（亮主/反主）；反主后只显示当前最优那一位的牌 */
+.av-bid-cards {
+    position: absolute;
+    bottom: -18px;
+    left: -16px;
+    display: flex;
+    align-items: flex-end;
+    gap: 2px;
+    padding: 3px 4px;
+    border-radius: 8px;
+    background: rgba(9, 24, 18, 0.92);
+    border: 2px solid #6ee7a8;
+    box-shadow: 0 0 12px rgba(110, 231, 168, 0.5), 0 2px 8px rgba(0, 0, 0, 0.5);
+    z-index: 6;
+    white-space: nowrap;
+}
+.av-bid-cards.red {
+    border-color: #ff8a8a;
+    box-shadow: 0 0 12px rgba(255, 138, 138, 0.5), 0 2px 8px rgba(0, 0, 0, 0.5);
+}
+.av-bid-cards b {
+    color: #e8f6ee;
+    font-size: 15px;
+    padding: 0 4px;
+}
+.av-bid-cards.red b {
+    color: #ffd9d9;
+}
+.avatar.bot {
+    border-color: rgba(120, 170, 255, 0.55);
+}
+.av-bot {
+    position: absolute;
+    top: -10px;
+    right: -10px;
+    font-size: 14px;
+    font-weight: 800;
+    letter-spacing: 0.5px;
+    color: #dce8ff;
+    background: #2b4a86;
+    border: 2px solid rgba(160, 195, 255, 0.7);
+    border-radius: 8px;
+    padding: 2px 7px;
+    z-index: 4;
+    box-shadow: 0 2px 8px rgba(0, 0, 0, 0.4);
 }
 
 /* ---- 右侧栏 ---- */
@@ -1293,10 +1422,12 @@ body.css-fs #stage {
     position: relative;
 }
 
-/* 发牌逐张揭示：DOM 完整、可点击，仅视觉上按 0.5s/张依次出现 */
+/* 发牌逐张揭示：DOM 完整、可点击，仅视觉上按 0.5s/张依次出现。
+   --deal-delay 由绝对时间算出（可为负），负值让动画直接跳到对应帧，
+   因此机器人行动触发的 DOM 重建不会让动画从头重播。 */
 .hcard.deal-anim {
     animation: deal-reveal 0.34s ease both;
-    animation-delay: calc(var(--deal-i, 0) * 0.5s);
+    animation-delay: var(--deal-delay, 0s);
 }
 @keyframes deal-reveal {
     from {

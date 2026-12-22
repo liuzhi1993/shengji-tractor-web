@@ -408,49 +408,102 @@ function largestUnitPairsFromComponents(components) {
     return max;
 }
 
-// 一张牌能否管住另一张牌：主牌管副牌，同级主牌比牌力，副牌同花色比点数
-function canBeatSingle(card, target, ctx) {
-    if (isTrump(target, ctx)) {
-        return isTrump(card, ctx) && strength(card, ctx) > strength(target, ctx);
+// 把甩牌拆成带原始牌 id 的组件（单张 / 对子 / 连对拖拉机），与 analyze 的 throw 组件划分一致
+function throwComponents(ids, ctx) {
+    var byKey = {};
+    var cards = ids.map(parseCard);
+    for (var i = 0; i < cards.length; i++) {
+        var k = pairKey(cards[i]);
+        (byKey[k] = byKey[k] || []).push(ids[i]);
     }
-    if (isTrump(card, ctx)) return true;
-    return card.suit === target.suit && card.rank > target.rank;
+    var pairCards = [];
+    var singles = [];
+    for (k in byKey) {
+        if (byKey[k].length >= 2) {
+            var parts = k.split('-');
+            pairCards.push({ suit: parts[0], rank: parseInt(parts[1], 10), key: k });
+        } else singles.push(k);
+    }
+    pairCards.sort(function (a, b) { return slotOf(a, ctx) - slotOf(b, ctx); });
+    var runs = [];
+    var run = [];
+    for (i = 0; i < pairCards.length; i++) {
+        if (run.length && slotOf(pairCards[i], ctx) - slotOf(run[run.length - 1], ctx) === 1) run.push(pairCards[i]);
+        else { if (run.length) runs.push(run); run = [pairCards[i]]; }
+    }
+    if (run.length) runs.push(run);
+    var comps = [];
+    for (i = 0; i < runs.length; i++) {
+        var r0 = runs[i];
+        var cids = [];
+        for (var j = 0; j < r0.length; j++) cids = cids.concat(byKey[r0[j].key]);
+        comps.push({
+            type: r0.length === 1 ? 'pair' : 'tractor',
+            group: groupOf(parseCard(cids[0]), ctx),
+            size: cids.length,
+            pairCount: r0.length,
+            strength: strength(r0[r0.length - 1], ctx),
+            cards: cids,
+        });
+    }
+    for (i = 0; i < singles.length; i++) {
+        var sp = singles[i].split('-');
+        var sc = { suit: sp[0], rank: parseInt(sp[1], 10) };
+        comps.push({
+            type: 'single',
+            group: groupOf(sc, ctx),
+            size: 1,
+            pairCount: 0,
+            strength: strength(sc, ctx),
+            cards: byKey[singles[i]].slice(),
+        });
+    }
+    return comps;
 }
 
-// 甩牌失败罚分：对每个其他玩家算能管住甩牌中几张牌（每张甩牌用对方一张牌匹配，取最省牌的匹配），
-// 取所有玩家中的最大值；每张罚 10 分
-function throwPenaltyCount(ids, hands, seat, ctx) {
-    var thrown = ids.map(parseCard).sort(function (a, b) {
-        return strength(a, ctx) - strength(b, ctx);
-    });
-    var max = 0;
+// 甩牌失败方案：返回基准玩家、被管住的组件张数、罚分、以及强制改出的最小被管组件；甩牌成功返回 null。
+// 每个组件独立判断：若有某位其他玩家手里有「同门、同结构、更大」的牌能压住，即被管住；
+// 单张压单张、对子压整对、连对压整段连对，主牌将吃副牌不算管住；同一对牌可管住多个组件。
+// 取单个玩家能管住最多张数为基准；强制改出其中最小的被管组件（单张 < 对子 < 连对，同级比点数）。
+function throwFailPlan(ids, hands, seat, ctx) {
+    var pat = analyze(ids, ctx);
+    if (!pat || pat.type !== 'throw') return null;
+    var comps = throwComponents(ids, ctx);
+    var best = null;
     for (var i = 0; i < hands.length; i++) {
         if (i === seat) continue;
-        var pool = (hands[i] || []).map(parseCard);
-        var used = {};
+        var hand = hands[i] || [];
         var cnt = 0;
-        for (var j = 0; j < thrown.length; j++) {
-            var pick = -1;
-            var pickStrength = Infinity;
-            for (var k = 0; k < pool.length; k++) {
-                if (used[k] || !canBeatSingle(pool[k], thrown[j], ctx)) continue;
-                var st = strength(pool[k], ctx);
-                if (pick < 0 || st < pickStrength) {
-                    pick = k;
-                    pickStrength = st;
-                }
-            }
-            if (pick >= 0) {
-                used[pick] = true;
-                cnt++;
+        var beaten = [];
+        for (var j = 0; j < comps.length; j++) {
+            if (handCanBeat(hand, comps[j], ctx)) {
+                cnt += comps[j].size;
+                beaten.push(comps[j]);
             }
         }
-        if (cnt > max) max = cnt;
+        if (!best || cnt > best.cnt) best = { seat: i, cnt: cnt, beaten: beaten };
     }
-    return max;
+    if (!best || best.cnt <= 0) return null;
+    var forced = best.beaten.slice().sort(function (a, b) {
+        if (a.pairCount !== b.pairCount) return a.pairCount - b.pairCount;
+        return a.strength - b.strength;
+    })[0];
+    return {
+        penaltyCount: best.cnt,
+        penaltyPoints: best.cnt * 10,
+        basisSeat: best.seat,
+        forcedIds: forced.cards.slice(),
+        thrownIds: ids.slice(),
+    };
 }
 
-// 判断某手牌是否含能压过 comp 的同组牌型
+// 甩牌失败罚分（被管住的张数，取单个玩家最大值）
+function throwPenaltyCount(ids, hands, seat, ctx) {
+    var plan = throwFailPlan(ids, hands, seat, ctx);
+    return plan ? plan.penaltyCount : 0;
+}
+
+// 判断某手牌是否含能压过 comp 的同组牌型（同门、同结构、更大）
 function handCanBeat(hand, comp, ctx) {
     var cards = hand.map(parseCard).filter(function (c) {
         return groupOf(c, ctx) === comp.group;
@@ -559,12 +612,14 @@ function validatePlay(hand, ids, trick, hands, seat, ctx) {
     if (!trick) {
         var pat = analyze(ids, ctx);
         if (!pat) return { ok: false, message: '同一手牌必须是同一花色（主牌算一门）' };
-        // 任何人都可以甩牌；能被人管住不算违规，按「甩牌失败」罚分（见 resolveTrick）
+        // 任何人都可以甩牌；被管住则「甩牌失败」，收回全部甩牌并强制改出最小被管组件，另罚分
         var throwPenalty = 0;
+        var throwFail = null;
         if (pat.type === 'throw') {
-            throwPenalty = throwPenaltyCount(ids, hands, seat, ctx);
+            throwFail = throwFailPlan(ids, hands, seat, ctx);
+            if (throwFail) throwPenalty = throwFail.penaltyCount;
         }
-        return { ok: true, pattern: pat, throwPenalty: throwPenalty };
+        return { ok: true, pattern: pat, throwPenalty: throwPenalty, throwFail: throwFail };
     }
 
     if (ids.length !== trick.size) {
@@ -852,12 +907,12 @@ function dealRound(game) {
 function bidOptions(hand, ctx) {
     var opts = [];
     var bySuit = {};
-    var jokerS = 0;
-    var jokerB = 0;
+    var jokerS = [];
+    var jokerB = [];
     for (var i = 0; i < hand.length; i++) {
         var c = parseCard(hand[i]);
-        if (c.rank === 16) jokerS++;
-        if (c.rank === 17) jokerB++;
+        if (c.rank === 16) jokerS.push(c.id);
+        if (c.rank === 17) jokerB.push(c.id);
         if (c.rank === ctx.levelRank) {
             if (!bySuit[c.suit]) bySuit[c.suit] = [];
             bySuit[c.suit].push(c.id);
@@ -881,8 +936,8 @@ function bidOptions(hand, ctx) {
             });
         }
     }
-    if (jokerS >= 2) opts.push({ priority: 3, suit: 'NT', cards: [], label: '亮无主（一对小王）' });
-    if (jokerB >= 2) opts.push({ priority: 4, suit: 'NT', cards: [], label: '反无主（一对大王）' });
+    if (jokerS.length >= 2) opts.push({ priority: 3, suit: 'NT', cards: jokerS.slice(0, 2), label: '亮无主（一对小王）' });
+    if (jokerB.length >= 2) opts.push({ priority: 4, suit: 'NT', cards: jokerB.slice(0, 2), label: '反无主（一对大王）' });
     return opts;
 }
 
@@ -903,6 +958,7 @@ function applyBid(game, seat, option) {
             suit: option.suit,
             seat: seat,
             label: option.label,
+            cards: (option.cards || []).slice(),
         };
         game.trumpSuit = option.suit;
         pushLog(game, seatName(game, seat) + ' ' + option.label);
@@ -961,12 +1017,28 @@ function applyPlay(game, seat, ids) {
     var check = validatePlay(game.hands[seat], ids, game.trick, game.hands, seat, ctx);
     if (!check.ok) return check;
 
+    // 甩牌失败：收回全部甩出的牌，强制改出被管住的最小组件；罚分在收墩时结算
+    var fail = check.throwFail;
+    var playIds = fail ? fail.forcedIds : ids;
+    var pat = fail ? analyze(playIds, ctx) : check.pattern;
     game.hands[seat] = game.hands[seat].filter(function (id) {
-        return ids.indexOf(id) < 0;
+        return playIds.indexOf(id) < 0;
     });
+    if (fail) {
+        pushLog(
+            game,
+            seatName(game, seat) +
+                ' 甩牌失败，收回 ' +
+                fail.thrownIds.length +
+                ' 张，强制出 ' +
+                playIds.map(function (id) { return displayCard(id, ctx); }).join(' ') +
+                '，罚 ' +
+                fail.penaltyPoints +
+                ' 分'
+        );
+    }
 
     if (!game.trick) {
-        var pat = check.pattern;
         game.trick = {
             leadSeat: seat,
             group: pat.group,
@@ -975,18 +1047,27 @@ function applyPlay(game, seat, ids) {
             type: pat.type,
             largestUnitPairs: pat.largestUnitPairs || 0,
             runCounts: pat.runCounts || {},
-            throwPenalty: check.throwPenalty || 0,
+            throwPenalty: fail ? fail.penaltyCount : 0,
+            throwFail: fail
+                ? {
+                      seat: seat,
+                      thrownIds: fail.thrownIds.slice(),
+                      forcedIds: fail.forcedIds.slice(),
+                      penaltyCount: fail.penaltyCount,
+                      penaltyPoints: fail.penaltyPoints,
+                  }
+                : null,
             plays: [],
         };
     }
-    game.trick.plays.push({ seat: seat, cards: ids.slice() });
+    game.trick.plays.push({ seat: seat, cards: playIds.slice() });
 
     if (game.trick.plays.length === 4) {
         resolveTrick(game);
     } else {
         game.turn = (seat + 1) % 4;
     }
-    return { ok: true };
+    return { ok: true, throwFail: fail || null, playedIds: playIds.slice() };
 }
 
 function resolveTrick(game) {
@@ -1200,6 +1281,8 @@ var EngineAPI = {
     matchesThrowStructure: matchesThrowStructure,
     validatePlay: validatePlay,
     throwPenaltyCount: throwPenaltyCount,
+    throwFailPlan: throwFailPlan,
+    throwComponents: throwComponents,
     selectionFeasible: selectionFeasible,
     playScore: playScore,
     trickWinner: trickWinner,
