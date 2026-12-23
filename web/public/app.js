@@ -1333,7 +1333,7 @@
                 return;
             }
             if (S.stats) {
-                renderStats();
+                statsHtml();
                 return;
             }
             if (S.replay) {
