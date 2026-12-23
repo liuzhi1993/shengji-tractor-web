@@ -2213,3 +2213,177 @@ body.css-fs #stage {
     opacity: 1;
     transform: translateX(-50%) translateY(0);
 }
+
+/* ================= 技术统计与表现评分 ================= */
+
+.stats-panel {
+    position: absolute;
+    inset: 0;
+    z-index: 60;
+    background: radial-gradient(120% 80% at 50% 0%, #1d4231 0%, #0b1712 72%);
+    display: flex;
+    flex-direction: column;
+    padding: 28px 40px;
+    gap: 20px;
+    overflow: auto;
+}
+
+.st-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 20px;
+    padding-bottom: 18px;
+    border-bottom: 1px solid rgba(255, 255, 255, 0.1);
+}
+
+.st-title {
+    font-size: 30px;
+    font-weight: 800;
+    color: #f3ead6;
+}
+
+.st-sub {
+    font-size: 16px;
+    color: #9db3a6;
+    margin-top: 6px;
+}
+
+.st-head-btns {
+    display: flex;
+    gap: 12px;
+}
+
+.st-body {
+    display: flex;
+    flex-direction: column;
+    gap: 22px;
+    flex: 1;
+    min-height: 0;
+}
+
+.st-table-wrap {
+    background: rgba(0, 0, 0, 0.22);
+    border: 1px solid rgba(216, 179, 74, 0.25);
+    border-radius: 12px;
+    overflow: hidden;
+}
+
+.st-table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 17px;
+    color: #e8e2d2;
+}
+
+.st-table th {
+    padding: 14px 12px;
+    text-align: center;
+    font-weight: 600;
+    color: #b9cbbd;
+    background: rgba(0, 0, 0, 0.25);
+    border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+    white-space: nowrap;
+}
+
+.st-table td {
+    padding: 15px 12px;
+    text-align: center;
+    border-bottom: 1px solid rgba(255, 255, 255, 0.05);
+}
+
+.st-table tr:last-child td {
+    border-bottom: none;
+}
+
+.st-row {
+    cursor: pointer;
+    transition: background 0.15s ease;
+}
+
+.st-row:hover {
+    background: rgba(255, 255, 255, 0.05);
+}
+
+.st-row.sel {
+    background: rgba(216, 179, 74, 0.16);
+}
+
+.st-name {
+    text-align: left !important;
+    font-weight: 600;
+    white-space: nowrap;
+}
+
+.st-score {
+    font-size: 20px;
+    font-weight: 800;
+}
+
+.st-score.pos, .st-rdelta.pos {
+    color: #6ee7a8;
+}
+
+.st-score.neg, .st-rdelta.neg {
+    color: #ff8a80;
+}
+
+.st-detail {
+    background: rgba(0, 0, 0, 0.22);
+    border: 1px solid rgba(255, 255, 255, 0.08);
+    border-radius: 12px;
+    padding: 18px 22px;
+    flex: 1;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+}
+
+.st-detail-title {
+    font-size: 18px;
+    font-weight: 600;
+    color: #f3ead6;
+    margin-bottom: 12px;
+}
+
+.st-reasons {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 10px;
+    overflow: auto;
+    align-content: flex-start;
+}
+
+.st-reason {
+    display: inline-flex;
+    align-items: center;
+    gap: 10px;
+    padding: 8px 14px;
+    border-radius: 8px;
+    background: rgba(255, 255, 255, 0.05);
+    font-size: 15px;
+}
+
+.st-rround {
+    color: #9db3a6;
+    font-size: 13px;
+}
+
+.st-rlabel {
+    color: #e8e2d2;
+}
+
+.st-rdelta {
+    font-weight: 700;
+}
+
+.st-empty {
+    color: #9db3a6;
+    font-size: 15px;
+}
+
+.st-legend {
+    font-size: 14px;
+    color: #9db3a6;
+    line-height: 1.6;
+}

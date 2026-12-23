@@ -284,7 +284,7 @@ function buildView(room, opts) {
     var canBury = game.phase === 'bury' && !spectator && game.bankerSeat === viewer;
     var canSelect = !spectator && (game.phase === 'bury' ? game.bankerSeat === viewer : canPlay);
     var canAdvance = !!(game.phase === 'play' && trick && trick.done);
-    // 联机时收墩展示由收墩者负责推进（其他人等同步），观战者不推进
+    // 联机时收轮展示由收轮者负责推进（其他人等同步），观战者不推进
     if (canAdvance && room.mode === 'cloud') {
         canAdvance = !spectator && viewer === trick.winner;
     }
@@ -294,7 +294,7 @@ function buildView(room, opts) {
     else if (game.phase === 'bidding') actHint = spectator ? '观战中' : canBid ? '选择亮主或过' : '等待其他人亮主';
     else if (game.phase === 'bury') actHint = canBury ? '请扣 8 张底牌（已选 ' + selected.length + ' 张）' : '庄家正在埋底';
     else if (game.phase === 'play') {
-        if (trick && trick.done) actHint = '点击继续进入下一墩';
+        if (trick && trick.done) actHint = '点击继续进入下一轮';
         else if (canPlay) actHint = trick ? '需要出 ' + trick.size + ' 张' : '你先出牌';
         else actHint = '等待 ' + (names[game.turn] || '') + ' 出牌';
     } else if (game.phase === 'result') actHint = '本局结束';
@@ -310,7 +310,7 @@ function buildView(room, opts) {
         }),
     };
 
-    // 已经出过的牌（每墩 4 家出牌 + 赢家 + 分数）
+    // 已经出过的牌（每轮 4 家出牌 + 赢家 + 分数）
     var history = [];
     var histRaw = game.history || [];
     for (var hi = 0; hi < histRaw.length; hi++) {
@@ -337,7 +337,7 @@ function buildView(room, opts) {
             plays: hPlays,
         });
     }
-    // 权限：玩家最多看上一墩（最近一墩）；观战者可看全部历史
+    // 权限：玩家最多看上一轮（最近一轮）；观战者可看全部历史
     var visibleHistory = spectator ? history : history.slice(-1);
 
     // 得分：只有闲家（非庄家方）得分；庄家及队友抓到的分不计分也不显示

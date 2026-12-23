@@ -30,6 +30,7 @@
         pollGen: 0,
         replay: null,
         replayTimer: null,
+        stats: null,
         cssFs: false,
         // 发牌动画：按 0.5s/张逐张揭示，用绝对时间驱动，DOM 重建也不重播
         dealRound: -1,
@@ -298,7 +299,7 @@
             '<div class="rule">守庄：闲家 0 分庄家升 3 级，1~35 分升 2 级，40~75 分升 1 级</div>' +
             '<div class="rule">上台：80 分不升级，每多 40 分升 1 级（过 A 不可跳过）</div>' +
             '<div class="rule">换庄：庄家方守庄成功由搭档坐庄，闲家上台由庄家下家坐庄</div>' +
-            '<div class="rule">抠底：末墩被闲家赢走，底牌分按最大牌型翻倍（单张×2、对子×4、两连对×8…）</div>' +
+            '<div class="rule">抠底：末轮被闲家赢走，底牌分按最大牌型翻倍（单张×2、对子×4、两连对×8…）</div>' +
             '<div class="rule">过 A：庄家方打 A 守庄成功即获胜</div>' +
             '</div>' +
             '</div>' +
@@ -559,7 +560,7 @@
         var trick = '';
         if (vm.trick && vm.trick.done) {
             trick =
-                '<div class="center-trick"><span>本墩 ' +
+                '<div class="center-trick"><span>本轮 ' +
                 vm.trick.points +
                 ' 分</span><span>' +
                 esc(vm.trick.winnerName) +
@@ -686,7 +687,7 @@
                 '</div></div>';
         }
 
-        // 已出过的牌（每墩 4 家出牌 + 赢家 + 分数，最新一墩在最上面）
+        // 已出过的牌（每轮 4 家出牌 + 赢家 + 分数，最新一轮在最上面）
         if (vm.history && vm.history.length) {
             var histList = vm.history.slice().reverse();
             var histHtml = '';
@@ -711,7 +712,7 @@
                 histHtml +=
                     '<div class="hist-trick"><div class="ht-head"><span>第 ' +
                     tr.no +
-                    ' 墩</span><span>' +
+                    ' 轮</span><span>' +
                     (tr.points ? tr.points + ' 分 · ' : '') +
                     esc(tr.winnerName) +
                     ' 收' +
@@ -725,7 +726,7 @@
             html +=
                 '<div class="side-sec"><div class="side-title">已出牌<small>' +
                 vm.history.length +
-                ' 墩</small></div><div class="hist-list">' +
+                ' 轮</small></div><div class="hist-list">' +
                 histHtml +
                 '</div></div>';
         }
@@ -948,6 +949,7 @@
             '</div><div class="result-btns">';
         if (S.room.log && S.room.log.rounds && S.room.log.rounds.length) {
             html += '<button class="btn gold" data-act="replayOpen">复盘</button>';
+            html += '<button class="btn gold" data-act="statsOpen">技术统计</button>';
         }
         if (!r.gameOver) {
             html += '<button class="btn gold" data-act="nextRound">继续下一局</button>';
@@ -996,6 +998,7 @@
             esc(vm.trumpText) +
             '</b></div>' +
             (canReplay ? '<button class="btn" data-act="replayOpen">复盘</button>' : '') +
+            (canReplay ? '<button class="btn" data-act="statsOpen">统计</button>' : '') +
             '<button class="btn ghost" data-act="fullscreen">' +
             fsLabel() +
             '</button>' +
@@ -1056,11 +1059,11 @@
         if (st.type === 'bury') return nm + ' 扣底 8 张';
         if (st.type === 'play') {
             return (
-                '第 ' + st.trick + ' 墩 · ' + nm + ' 出牌 ' + st.ids.map(cardTextOf).join(' ')
+                '第 ' + st.trick + ' 轮 · ' + nm + ' 出牌 ' + st.ids.map(cardTextOf).join(' ')
             );
         }
         if (st.type === 'advance') {
-            return '第 ' + st.trick + ' 墩 · ' + seatNameOf(st.winner) + ' 收墩，得 ' + st.points + ' 分';
+            return '第 ' + st.trick + ' 轮 · ' + seatNameOf(st.winner) + ' 收轮，得 ' + st.points + ' 分';
         }
         return '';
     }
@@ -1100,6 +1103,7 @@
         var rounds = replayRounds();
         if (!rounds.length) return toast('还没有可复盘的记录');
         stopReplayTimer();
+        S.stats = null;
         S.replay = { roundIdx: rounds.length - 1, stepIdx: -1, auto: false };
         render();
     }
@@ -1163,7 +1167,7 @@
                 last +
                 '">' +
                 t +
-                ' 墩</button>';
+                ' 轮</button>';
         }
 
         var handsHtml = vm.revealPanels
@@ -1244,10 +1248,79 @@
             (total + 1) +
             ' 步</span>' +
             '</div>' +
-            '<div class="rp-row"><span class="rp-label">墩</span><div class="rp-chips">' +
+            '<div class="rp-row"><span class="rp-label">轮</span><div class="rp-chips">' +
             trickChips +
             '</div></div>' +
             '</div>' +
+            '</div>';
+    }
+
+    /* ---------------- 技术统计与表现评分 ---------------- */
+
+    function openStats() {
+        var rounds = replayRounds();
+        if (!rounds.length) return toast('还没有可统计的记录');
+        stopReplayTimer();
+        S.replay = null;
+        S.stats = { seat: S.seat >= 0 ? S.seat : 0 };
+        render();
+    }
+
+    function closeStats() {
+        S.stats = null;
+        render();
+    }
+
+    function statsHtml() {
+        var rounds = replayRounds();
+        var names = (S.room.seats || []).map(function (s) { return s.name; });
+        var data = window.Stats.compute({ rounds: rounds }, names);
+        var sel = S.stats.seat;
+        var rank = data.seats.slice().sort(function (a, b) { return b.score - a.score; });
+        var cols = [
+            ['pointsCaught', '抓分'], ['tricksWon', '赢轮'], ['ruffs', '将吃'],
+            ['leads', '领出'], ['throwsOk', '甩成'], ['throwFails', '甩败'],
+            ['dumpedPoints', '垫分'], ['overtook', '压队友'], ['kitty', '抠底'],
+        ];
+        var ths = cols.map(function (c) { return '<th>' + c[1] + '</th>'; }).join('');
+        var rows = data.seats.map(function (s) {
+            var tds = cols.map(function (c) { return '<td>' + s.metrics[c[0]] + '</td>'; }).join('');
+            var cls = s.score > 0 ? 'pos' : s.score < 0 ? 'neg' : '';
+            return '<tr class="' + (s.seat === sel ? 'sel ' : '') + 'st-row" data-act="statsSeat" data-seat="' + s.seat + '">' +
+                '<td class="st-name">' + esc(s.name) + '</td>' +
+                '<td class="st-score ' + cls + '">' + (s.score > 0 ? '+' : '') + s.score + '</td>' +
+                tds + '</tr>';
+        }).join('');
+        var me = data.seats[sel];
+        var reasons = (me.reasons || []).slice().reverse();
+        var reasonHtml = reasons.length
+            ? reasons.map(function (r) {
+                var tag = r.round > 0 ? '第' + r.round + '轮' : '开局';
+                var cls = r.delta > 0 ? 'pos' : 'neg';
+                return '<div class="st-reason"><span class="st-rround">' + tag + '</span>' +
+                    '<span class="st-rlabel">' + esc(r.label) + '</span>' +
+                    '<span class="st-rdelta ' + cls + '">' + (r.delta > 0 ? '+' : '') + r.delta + '</span></div>';
+            }).join('')
+            : '<div class="st-empty">暂无评分明细</div>';
+        var best = rank[0];
+        var summary = '共 ' + data.totalRounds + ' 局 · 表现最佳：' + esc(best.name) + '（' + (best.score > 0 ? '+' : '') + best.score + '）';
+
+        stage.innerHTML =
+            '<div class="stats-panel">' +
+            '<div class="st-head">' +
+            '<div><div class="st-title">技术统计 · 表现评分</div><div class="st-sub">' + esc(summary) + '</div></div>' +
+            '<div class="st-head-btns">' +
+            '<button class="btn ghost" data-act="fullscreen">' + fsLabel() + '</button>' +
+            '<button class="btn ghost" data-act="statsClose">关闭</button>' +
+            '</div></div>' +
+            '<div class="st-body">' +
+            '<div class="st-table-wrap"><table class="st-table"><thead><tr>' +
+            '<th>玩家</th><th>表现分</th>' + ths + '</tr></thead><tbody>' + rows + '</tbody></table></div>' +
+            '<div class="st-detail"><div class="st-detail-title">' + esc(me.name) + ' 的评分明细（点表格行切换玩家）</div>' +
+            '<div class="st-reasons">' + reasonHtml + '</div></div>' +
+            '</div>' +
+            '<div class="st-legend">表现分按决策质量加减：赢轮/抓分/将吃/甩牌成功/抠底加分；甩牌失败/垫分/压队友扣分。' +
+            '黄色高亮为当前查看的玩家。</div>' +
             '</div>';
     }
 
@@ -1257,6 +1330,10 @@
         if (S.screen === 'room') {
             if (!S.room) {
                 stage.innerHTML = '<div class="loading">正在进入房间…</div>';
+                return;
+            }
+            if (S.stats) {
+                renderStats();
                 return;
             }
             if (S.replay) {
@@ -1288,6 +1365,7 @@
         S.lastPhase = '';
         S.advanceKey = '';
         S.replay = null;
+        S.stats = null;
         stopReplayTimer();
         stopDealAnim();
         S.dealRound = -1;
@@ -1415,6 +1493,7 @@
         S.globalView = false;
         S.lastPhase = '';
         S.replay = null;
+        S.stats = null;
         S.screen = 'home';
         try {
             var p = new URLSearchParams(location.search);
@@ -1460,7 +1539,7 @@
         }, total * 500 + 400);
     }
 
-    /* ---------------- 收墩推进 ---------------- */
+    /* ---------------- 收轮推进 ---------------- */
 
     function clearAdvance() {
         if (S.advanceTimer) {
@@ -1788,6 +1867,14 @@
         if (act === 'leave') return onLeave();
         if (act === 'replayOpen') return openReplay();
         if (act === 'replayClose') return closeReplay();
+        if (act === 'statsOpen') return openStats();
+        if (act === 'statsClose') return closeStats();
+        if (act === 'statsSeat') {
+            if (!S.stats) return;
+            S.stats.seat = Number(el.getAttribute('data-seat'));
+            render();
+            return;
+        }
         if (act === 'replayPrev') {
             if (!S.replay) return;
             return replayJump(Math.max(-1, S.replay.stepIdx - 1));
